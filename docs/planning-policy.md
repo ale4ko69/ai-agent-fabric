@@ -23,10 +23,13 @@ evidence -> plan -> KEPLER verdict -> approval gate -> implementation
 
 The Plan role authors the proposal; it cannot approve its own plan. KEPLER reviews
 scope, alternatives, risks, validation, and evidence, then returns `advice`,
-`challenge`, or `block`. Planned work requires explicit owner approval of the current
-reviewed package. Implementation is blocked until challenges are resolved, blocks are
-lifted by new evidence, and the required approval is present. See
-[task specifications](task-specs.md) for terminal and agent-attested chat methods.
+`challenge`, or `block`. Planned work requires an explicit decision on the current
+reviewed package, either from the owner or from Root under a valid, task-scoped owner
+delegation. The grant and Root's separate decision are agent-attested assertions, not
+authenticated identities. A grant does not itself approve the plan or authorize other
+gates. Implementation is blocked until challenges are resolved, blocks are lifted by
+new evidence, and current approval is present at entry. See
+[task specifications](task-specs.md) for the methods and expiry and revocation rules.
 
 ## Scope lock
 

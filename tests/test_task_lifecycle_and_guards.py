@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from ai_agent_fabric.harness import flush_guard_traces, record_checkpoint
 from ai_agent_fabric.memory import MEMORY_SCHEMA_VERSION, acknowledge_result, attest_new_product_mvp_approval, claim_socrates_chat, initialize, mark_request_dispatched, pending_requests, record, submit_request, submit_result
 from ai_agent_fabric.release_journal import project_journal, release_notes
 from ai_agent_fabric.socrates import record_guard_failure, record_harness_signal, resolve_guard, transition_step
-from ai_agent_fabric.task_specs import approval_preview, attest_chat_approval, create_task, implementation_readiness, new_product_mvp_preview, validate_task, workflow_steps
+from ai_agent_fabric.task_specs import approval_preview, attest_chat_approval, attest_root_delegation, attest_root_approval, revoke_root_delegation, create_task, implementation_readiness, new_product_mvp_preview, validate_task, workflow_steps
 
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,87 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.directory.cleanup()
+
+    def test_legacy_approval_wait_is_read_only_and_rechecks_grant_and_readiness(self) -> None:
+        result = start_task(self.project, "Delegated feature", "planned")
+        task = result["task_id"]
+        package = Path(result["package"])
+        claim_socrates_chat(self.project, task, "socrates-chat")
+        evidence = str((package / "spec.md").relative_to(self.project)).replace("\\", "/")
+        with self.assertRaisesRegex(ValueError, "workflow order"):
+            transition_step(self.project, task, "implementation", "done", evidence, "premature")
+        for step in ("intake", "discovery", "plan", "kepler"):
+            transition_step(self.project, task, step, "done", evidence, "reviewed")
+        state = restore_task(self.project, task)["memory"]["lifecycle"]
+        self.assertEqual(state["continuation"]["reason"], "owner-approval-required")
+        grant = attest_root_delegation(self.project, task, "owner-chat", "root-chat")
+        db = self.project / ".agent-fabric/memory.db"
+        before = db.read_bytes()
+        state = restore_task(self.project, task)["memory"]["lifecycle"]
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(state["status"], "awaiting-owner-approval")
+        self.assertEqual(state["continuation"]["reason"], "root-approval-required")
+        with self.assertRaisesRegex(ValueError, "current approval"):
+            transition_step(self.project, task, "human-approval", "done", evidence, "not proof")
+        verdict_path = package / "kepler.json"
+        verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+        verdict["verdict"] = "advice"
+        verdict_path.write_text(json.dumps(verdict), encoding="utf-8")
+        preview = approval_preview(self.project, task)
+        attest_root_approval(self.project, task, preview["kepler_verdict_sha256"], grant["grant_id"], grant["grant_sha256"], "root-chat")
+        revoke_root_delegation(self.project, task, grant["grant_id"], "owner-chat")
+        self.assertEqual(restore_task(self.project, task)["memory"]["lifecycle"]["continuation"]["reason"], "owner-approval-required")
+        with self.assertRaisesRegex(ValueError, "current approval"):
+            transition_step(self.project, task, "human-approval", "done", evidence, "revoked")
+        replacement = attest_root_delegation(self.project, task, "owner-chat", "root-chat")
+        preview = approval_preview(self.project, task)
+        attest_root_approval(self.project, task, preview["kepler_verdict_sha256"], replacement["grant_id"], replacement["grant_sha256"], "root-chat")
+        entered = transition_step(self.project, task, "human-approval", "done", evidence, "valid delegated decision")
+        self.assertEqual(entered["next_action"], "implementation")
+        revoke_root_delegation(self.project, task, replacement["grant_id"], "owner-chat")
+        closed = transition_step(self.project, task, "implementation", "done", evidence, "implementation completed")
+        self.assertEqual(closed["next_action"], "review")
+        with closing(sqlite3.connect(db)) as connection:
+            rows = connection.execute("SELECT step_id, status FROM task_steps WHERE session_id=? ORDER BY rowid", (task,)).fetchall()
+            self.assertIn(("human-approval", "done"), rows)
+            self.assertIn(("implementation", "done"), rows)
+        reopened = restore_task(self.project, task)["memory"]["lifecycle"]
+        self.assertEqual(reopened["continuation"]["step_id"], "review")
+
+    def test_root_grant_does_not_approve_new_product_mvp(self) -> None:
+        result = start_task(self.project, "New product", "planned", new_product=True)
+        task = result["task_id"]
+        package = Path(result["package"])
+        claim_socrates_chat(self.project, task, "socrates-chat")
+        attest_root_delegation(self.project, task, "owner-chat", "root-chat")
+        (package / "mvp-scope.json").write_text(json.dumps({"schema_version": 1, "scope": ["first release"], "exclusions": [], "acceptance_criteria": ["works"], "constraints": []}), encoding="utf-8")
+        evidence = str((package / "spec.md").relative_to(self.project)).replace("\\", "/")
+        transition_step(self.project, task, "intake", "done", evidence, "classified")
+        with self.assertRaisesRegex(PermissionError, "MVP owner approval"):
+            transition_step(self.project, task, "discovery", "done", evidence, "grant alone is insufficient")
+
+    def test_release_0131_database_upgrades_and_preserves_waiting_lifecycle(self) -> None:
+        package = create_task(self.project, "Legacy task", "planned", "legacy-task")
+        database = self.project / ".agent-fabric/memory.db"
+        shutil.copyfile(SOURCE_ROOT / "tests/fixtures/fabric-0.1.31-memory.sqlite", database)
+        with closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 13)
+            original_steps = connection.execute("SELECT step_id, status FROM task_steps WHERE session_id='legacy-task' ORDER BY rowid").fetchall()
+        initialize(self.project)
+        state = restore_task(self.project, "legacy-task")["memory"]
+        self.assertEqual(state["socrates_chat"]["thread_id"], "legacy-socrates")
+        self.assertEqual(state["lifecycle"]["status"], "awaiting-owner-approval")
+        self.assertEqual(state["lifecycle"]["continuation"]["reason"], "owner-approval-required")
+        grant = attest_root_delegation(self.project, "legacy-task", "owner-chat", "root-chat")
+        before = database.read_bytes()
+        state = restore_task(self.project, "legacy-task")["memory"]
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual(state["lifecycle"]["continuation"]["reason"], "root-approval-required")
+        with closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], MEMORY_SCHEMA_VERSION)
+            self.assertEqual(connection.execute("SELECT step_id, status FROM task_steps WHERE session_id='legacy-task' ORDER BY rowid").fetchall(), original_steps)
+        revoke_root_delegation(self.project, "legacy-task", grant["grant_id"], "owner-chat")
+        self.assertEqual(restore_task(self.project, "legacy-task")["memory"]["lifecycle"]["continuation"]["reason"], "owner-approval-required")
 
     def test_new_product_preview_is_read_only_and_rejects_small_bug(self) -> None:
         before = (self.project / ".agent-fabric/memory.db").read_bytes()

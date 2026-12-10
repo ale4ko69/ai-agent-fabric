@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from ai_agent_fabric.task_specs import approve_planned_task, approval_preview, attest_chat_approval, create_task, implementation_readiness, slugify, validate_task
+from ai_agent_fabric.task_specs import approve_planned_task, approval_preview, attest_chat_approval, attest_root_delegation, attest_root_approval, delegation_preview, revoke_root_delegation, create_task, implementation_readiness, slugify, validate_task
 from ai_agent_fabric.distribution import install_release, onboard_project
 
 
@@ -106,7 +106,60 @@ class TaskSpecsTest(unittest.TestCase):
             approval_path.write_text(json.dumps(approval), encoding="utf-8")
             result = implementation_readiness(project, "add-account-export")
             self.assertFalse(result["ready"])
-            self.assertIn("Planned work requires explicit human approval", result["reasons"])
+            self.assertIn("Planned work requires explicit human approval or a valid delegated Root decision", result["reasons"])
+
+    def test_root_decision_requires_current_task_bound_grant_and_revocation_invalidates_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = bound_project(Path(directory))
+            package = create_task(project, "Add account export", "planned")
+            kepler_path = package / "kepler.json"
+            verdict = json.loads(kepler_path.read_text(encoding="utf-8"))
+            verdict["verdict"] = "advice"
+            kepler_path.write_text(json.dumps(verdict), encoding="utf-8")
+            task = "add-account-export"
+            grant = attest_root_delegation(project, task, "owner-chat", "root-chat")
+            preview = approval_preview(project, task)
+            with self.assertRaises(ValueError):
+                attest_root_delegation(project, task, "owner-chat", "root-chat")
+            with self.assertRaises(ValueError):
+                attest_root_approval(project, task, preview["kepler_verdict_sha256"], grant["grant_id"], grant["grant_sha256"], "wrong-chat")
+            approval = attest_root_approval(project, task, preview["kepler_verdict_sha256"], grant["grant_id"], grant["grant_sha256"], "root-chat")
+            self.assertTrue(implementation_readiness(project, task)["ready"])
+            self.assertEqual(json.loads(approval.read_text(encoding="utf-8"))["approved_by"], "root")
+            with self.assertRaises(ValueError):
+                revoke_root_delegation(project, task, "wrong-id", "owner-chat")
+            revoke_root_delegation(project, task, grant["grant_id"], "owner-chat")
+            self.assertFalse(implementation_readiness(project, task)["ready"])
+            replacement = attest_root_delegation(project, task, "owner-chat", "root-chat")
+            self.assertNotEqual(replacement["grant_id"], grant["grant_id"])
+            self.assertFalse(implementation_readiness(project, task)["ready"])
+            with self.assertRaises(ValueError):
+                attest_root_approval(project, task, preview["kepler_verdict_sha256"], grant["grant_id"], grant["grant_sha256"], "root-chat")
+
+    def test_root_grant_fails_closed_on_malformed_scope_time_and_changed_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = bound_project(Path(directory))
+            package = create_task(project, "Add account export", "planned")
+            kepler = package / "kepler.json"
+            verdict = json.loads(kepler.read_text(encoding="utf-8"))
+            verdict["verdict"] = "advice"
+            kepler.write_text(json.dumps(verdict), encoding="utf-8")
+            task = "add-account-export"
+            grant = attest_root_delegation(project, task, "owner-chat", "root-chat")
+            digest = approval_preview(project, task)["kepler_verdict_sha256"]
+            attest_root_approval(project, task, digest, grant["grant_id"], grant["grant_sha256"], "root-chat")
+            path = package / "delegation.json"
+            original = json.loads(path.read_text(encoding="utf-8"))
+            for key, value in (("task_id", "other-task"), ("granted_at", "2999-01-01T00:00:00Z"), ("expires_at", "2000-01-01T00:00:00Z"), ("status", "revoked")):
+                altered = dict(original, **{key: value})
+                path.write_text(json.dumps(altered), encoding="utf-8")
+                self.assertFalse(implementation_readiness(project, task)["ready"], key)
+            path.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
+            self.assertEqual(delegation_preview(project, task)["state"], "invalid")
+            self.assertFalse(implementation_readiness(project, task)["ready"])
+            path.write_text(json.dumps(original, indent=2) + "\n", encoding="utf-8")
+            (package / "plan.md").write_text("changed", encoding="utf-8")
+            self.assertFalse(implementation_readiness(project, task)["ready"])
 
     def test_changed_kepler_verdict_invalidates_terminal_approval(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

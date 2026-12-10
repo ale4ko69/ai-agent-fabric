@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AI Agent Fabric task-scoped Root delegation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "task_id", "grant_id", "granted_by", "delegated_to", "authority", "owner_chat_reference", "root_chat_reference", "granted_at", "expires_at", "status"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "task_id": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"},
+    "grant_id": {"type": "string", "format": "uuid"},
+    "granted_by": {"const": "human"},
+    "delegated_to": {"const": "root"},
+    "authority": {"const": "approve-reviewed-plan"},
+    "owner_chat_reference": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\r\\n]+$"},
+    "root_chat_reference": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\r\\n]+$"},
+    "granted_at": {"type": "string", "format": "date-time"},
+    "expires_at": {"type": "string", "format": "date-time"},
+    "status": {"enum": ["active", "revoked"]}
+  }
+}

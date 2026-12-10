@@ -43,6 +43,10 @@ ai-agent-fabric spec readiness <project> <task-id> --json
 ai-agent-fabric spec approve <project> <task-id> --preview
 ai-agent-fabric spec approve <project> <task-id>
 ai-agent-fabric spec attest-chat-approval <project> <task-id> --reviewed-kepler-sha256 <hash> --chat-reference <reference>
+ai-agent-fabric spec delegation-preview <project> <task-id> --json
+ai-agent-fabric spec attest-root-delegation <project> <task-id> --owner-chat-reference <id> --root-chat-reference <id> --json
+ai-agent-fabric spec revoke-root-delegation <project> <task-id> --grant-id <uuid> --owner-chat-reference <id> --json
+ai-agent-fabric spec attest-root-approval <project> <task-id> --reviewed-kepler-sha256 <hash> --grant-id <uuid> --grant-sha256 <hash> --root-chat-reference <id> --json
 ```
 
 Use `--id` when a project already has a stable task identifier. A new command refuses
@@ -72,7 +76,7 @@ Plato, Kepler, Heracles, Athena, or Euclid has executed.
 `spec readiness` is read-only. For a `small-bug`, it confirms the lightweight local
 package path. For planned work, it requires that `kepler.json` reviews the current spec
 and plan revisions and returns `advice`, and that `approval.json` records explicit
-approval by a human for those same revisions. `challenge`, `block`, a pending verdict,
+approval by a human or a validly delegated Root for those same revisions. `challenge`, `block`, a pending verdict,
 stale approval, or an `amendment-request` all keep implementation blocked.
 
 The verdict and approval also carry SHA-256 values for the exact current `spec.md`,
@@ -90,6 +94,32 @@ personal-use mode: the chat reference is an agent assertion and is not independe
 authenticated. It binds the task and reviewed artifacts and verdict, and expires after
 24 hours. It does not approve a different task or permit automatic approval. Retain
 terminal approvals as before. A passkey-backed verifier is a later stage.
+
+### Delegated Root decision
+
+An explicit owner instruction to Root to lead a named task permits an agent to attest
+a task-scoped delegation after observing that instruction and both actual chat IDs.
+`delegation.json` is a closed version-1 record, scoped to one task, with a fresh UUID,
+the owner and Root source references, UTC validity (at most seven days) and status.
+An active grant cannot be overwritten. After explicit owner revocation, record it with
+the current UUID and original owner source before proceeding. A revoked or expired
+grant can be replaced only after a new explicit owner instruction; replacement changes
+the UUID and digest. The runtime cannot observe off-system revocation.
+
+Present the exact approval preview to Root; a grant is not itself a plan approval.
+After Root explicitly approves that preview, attest the Root decision using its chat ID,
+the previewed Kepler hash, grant UUID and SHA-256. The record identifies `root` and
+`agent-attested-root-chat`, binds task, revisions, content, verdict and grant, and
+expires after 24 hours or at grant expiry. Readiness recomputes all evidence and fails
+closed when it is missing, stale, changed, revoked, expired or mismatched. Both the
+grant and decision are assertions by the agent, not authenticated identity proof.
+Neither grants rollout authority nor changes the separate New Product MVP owner gate.
+
+The legacy persisted `human-approval` step and `awaiting-owner-approval` status remain
+for database compatibility. Display the current continuation reason and action: a
+valid grant requests Root's decision; otherwise request the owner's decision. Restore
+recomputes this distinction without modifying the database. A gate transition requires
+current readiness, not merely an evidence filename.
 
 Kepler may record an out-of-scope finding only as `backlog` or `amendment-request`.
 The latter requires the owner to amend the spec, then a revised plan and a new Kepler

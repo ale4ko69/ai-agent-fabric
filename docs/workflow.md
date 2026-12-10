@@ -23,7 +23,7 @@ User-level client bootstrap        Project-only pinned launcher
                      edit + evidence  tasks        Aristotle evidence
                                       + evidence       -> Plato plan
                                                        -> Kepler verdict
-                                                       -> owner approval
+                                                       -> owner or delegated Root approval
                                                        -> Heracles implementation
                                                        -> Athena review
                                                        -> authorized validation
@@ -86,6 +86,11 @@ For planned work, Aristotle establishes evidence, Plato creates the bounded plan
 Kepler independently challenges it. Kepler cannot widen the spec: a new concern is
 deferred or explicitly accepted by the human owner as a spec amendment, after which
 Plato revises the plan and Kepler gives a fresh verdict.
+The owner may approve the exact reviewed package or explicitly delegate that decision
+to Root for the named task. The grant and Root's separate decision are agent assertions,
+not authenticated proof; neither a general instruction to continue nor a grant alone
+is approval. See [task specifications](task-specs.md#delegated-root-decision). The
+separate New Product MVP contract remains owner-only.
 
 ## New Product (opt-in)
 

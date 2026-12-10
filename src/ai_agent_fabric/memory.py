@@ -10,7 +10,7 @@ from .identifiers import is_safe_identifier
 
 from .project_state import state_path
 from .release_journal import capture_completion, output_baseline, verify_outputs
-from .task_specs import new_product_context, new_product_mvp_preview, package_path, workflow_steps
+from .task_specs import new_product_context, new_product_mvp_preview, package_path, workflow_steps, delegation_preview, implementation_readiness
 
 
 SECRET_FIELD_MARKERS = {"token", "password", "secret", "apikey", "authorization", "credential", "privatekey"}
@@ -497,14 +497,11 @@ def _derive_task_action(connection: sqlite3.Connection, session_id: str, *, proj
             (session_id, step["step_id"]),
         )
     if step["step_id"] == "human-approval":
+        continuation = _approval_continuation(project_root, session_id)
         return {
             "next_action": "owner-approval",
             "status": "awaiting-owner-approval",
-            "continuation": {
-                "kind": "await-owner-approval",
-                "reason": "owner-approval-required",
-                "recommended_action": "approve-reviewed-package",
-            },
+            "continuation": continuation,
         }
     return {
         "next_action": step["step_id"],
@@ -572,6 +569,12 @@ def advance_task_step(
                 ).fetchone()
                 if earlier_open is not None:
                     raise ValueError("task steps must advance in workflow order")
+                if (step_id == "human-approval" and closing) or (step_id == "implementation" and row["status"] == "pending"):
+                    if step_id == "human-approval" and status == "skipped":
+                        raise ValueError("planned approval gate cannot be skipped")
+                    readiness = implementation_readiness(project_root, session_id)
+                    if not readiness["ready"]:
+                        raise ValueError("Implementation requires current approval: " + "; ".join(readiness["reasons"]))
                 connection.execute(
                     "UPDATE task_steps SET status=?, closure_artifact=?, closure_reason=? WHERE session_id=? AND step_id=?",
                     (status, closure_artifact, closure_reason, session_id, step_id),
@@ -974,7 +977,7 @@ def restore(project_root: Path, session_id: str) -> dict[str, Any]:
         connection.close()
     lifecycle_payload = dict(lifecycle) if lifecycle is not None else None
     if lifecycle_payload is not None:
-        lifecycle_payload["continuation"] = _continuation_from_lifecycle(lifecycle_payload)
+        lifecycle_payload["continuation"] = _continuation_from_lifecycle(lifecycle_payload, project_root, session_id)
     return {
         "session": dict(session),
         "records": [{**dict(row), "evidence": json.loads(row["evidence_json"])} for row in rows],
@@ -987,16 +990,22 @@ def restore(project_root: Path, session_id: str) -> dict[str, Any]:
     }
 
 
-def _continuation_from_lifecycle(lifecycle: dict[str, Any]) -> dict[str, str]:
+def _approval_continuation(project_root: Path | None, session_id: str) -> dict[str, str]:
+    try:
+        delegated = project_root is not None and delegation_preview(project_root, session_id)["state"] == "active"
+    except (ValueError, OSError):
+        delegated = False
+    if delegated:
+        return {"kind": "await-root-approval", "reason": "root-approval-required", "recommended_action": "request-root-decision"}
+    return {"kind": "await-owner-approval", "reason": "owner-approval-required", "recommended_action": "approve-reviewed-package"}
+
+
+def _continuation_from_lifecycle(lifecycle: dict[str, Any], project_root: Path | None = None, session_id: str = "") -> dict[str, str]:
     """Explain a persisted lifecycle state without changing durable task data."""
     status = lifecycle.get("status")
     next_action = lifecycle.get("next_action")
     if status == "awaiting-owner-approval":
-        return {
-            "kind": "await-owner-approval",
-            "reason": "owner-approval-required",
-            "recommended_action": "approve-reviewed-package",
-        }
+        return _approval_continuation(project_root, session_id)
     if status == "blocked":
         return {"kind": "blocked", "reason": "guard-blocked", "recommended_action": "resolve-guard-blocker"}
     if status == "escalated":

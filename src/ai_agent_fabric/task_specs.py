@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import shutil
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 
@@ -367,6 +368,8 @@ def validate_task(project_root: Path, task_id: str) -> list[str]:
         require_task_id(metadata["id"])
     except ValueError:
         return ["task.json.id must be lowercase ASCII kebab-case"]
+    if metadata["id"] != task_id:
+        return ["task.json.id must match its task package"]
     if metadata.get("status") not in {"active", "archived"}:
         return ["task.json has an unsupported status"]
     tracker = metadata.get("tracker")
@@ -432,23 +435,22 @@ def implementation_readiness(project_root: Path, task_id: str) -> dict[str, obje
     kepler = _load_json_object(kepler_path, "Kepler verdict", reasons)
     approval = _load_json_object(_package_file(package, "approval.json"), "approval", reasons)
     current_digests = _artifact_digests(package, _research_baseline_sha256(kepler))
-    if kepler:
-        _validate_kepler_verdict(kepler, spec_revision, plan_revision, current_digests, reasons)
-    if approval:
-        _validate_approval(approval, spec_revision, plan_revision, current_digests, _sha256_file(kepler_path), reasons, metadata["id"])
+    _validate_kepler_verdict(kepler, spec_revision, plan_revision, current_digests, reasons)
+    _validate_approval(approval, spec_revision, plan_revision, current_digests, _sha256_file(kepler_path), reasons, metadata["id"], package)
     return {
         "task_id": metadata["id"],
         "work_class": work_class,
         "ready": not reasons,
         "reasons": reasons,
-        "rule": "planned work requires a current Kepler advice verdict and explicit human approval",
+        "rule": "planned work requires a current Kepler advice verdict and an explicit human or delegated Root decision",
+        "decision_source": approval.get("approved_by") if not reasons else None,
     }
 
 
 def _load_json_object(path: Path, label: str, errors: list[str] | None = None) -> dict[str, object]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_mvp_fields)
+    except (OSError, ValueError):
         if errors is not None:
             errors.append(f"{label} must be valid JSON")
             return {}
@@ -487,11 +489,16 @@ def _validate_kepler_verdict(verdict: dict[str, object], spec_revision: object, 
         reasons.append("A requested spec amendment requires a revised plan and fresh Kepler verdict")
 
 
-def _validate_approval(approval: dict[str, object], spec_revision: object, plan_revision: object, artifact_digests: dict[str, str], kepler_sha256: str, reasons: list[str], task_id: str) -> None:
+def _validate_approval(approval: dict[str, object], spec_revision: object, plan_revision: object, artifact_digests: dict[str, str], kepler_sha256: str, reasons: list[str], task_id: str, package: Path) -> None:
     required = {"schema_version", "spec_revision", "plan_revision", "artifact_digests", "kepler_verdict_sha256", "approved", "approved_by", "approval_method", "approved_at"}
     method = approval.get("approval_method")
-    if method == "agent-attested-chat":
+    if not isinstance(method, str):
+        reasons.append("Planned work requires explicit human approval or a valid delegated Root decision")
+        return
+    if method in {"agent-attested-chat", "agent-attested-root-chat"}:
         required |= {"task_id", "chat_reference", "expires_at"}
+    if method == "agent-attested-root-chat":
+        required |= {"grant_id", "grant_sha256"}
     if set(approval) != required or type(approval.get("schema_version")) is not int or approval["schema_version"] != 1:
         reasons.append("approval.json must use the declared approval shape")
         return
@@ -506,13 +513,12 @@ def _validate_approval(approval: dict[str, object], spec_revision: object, plan_
         reasons.append("Approval does not match the current task artifacts and Kepler verdict")
     if (
         approval.get("approved") is not True
-        or approval.get("approved_by") != "human"
-        or method not in {"interactive-terminal", "agent-attested-chat"}
+        or (approval.get("approved_by"), method) not in (("human", "interactive-terminal"), ("human", "agent-attested-chat"), ("root", "agent-attested-root-chat"))
         or not isinstance(approval.get("approved_at"), str)
     ):
-        reasons.append("Planned work requires explicit human approval")
-    if method == "agent-attested-chat":
-        if approval.get("task_id") != task_id or not isinstance(approval.get("chat_reference"), str) or not approval["chat_reference"].strip():
+        reasons.append("Planned work requires explicit human approval or a valid delegated Root decision")
+    if method in {"agent-attested-chat", "agent-attested-root-chat"}:
+        if approval.get("task_id") != task_id or not _valid_chat_reference(approval.get("chat_reference")):
             reasons.append("Chat approval must identify the current task and source chat")
         try:
             approved_at = datetime.fromisoformat(str(approval.get("approved_at")).replace("Z", "+00:00"))
@@ -522,6 +528,16 @@ def _validate_approval(approval: dict[str, object], spec_revision: object, plan_
                 raise ValueError
         except (ValueError, OverflowError):
             reasons.append("Chat approval is expired or has invalid validity dates")
+    if method == "agent-attested-root-chat":
+        try:
+            grant, digest = _current_grant(package, task_id)
+            if (approval.get("grant_id") != grant["grant_id"] or approval.get("grant_sha256") != digest
+                    or approval.get("chat_reference") != grant["root_chat_reference"]
+                    or _utc_time(approval.get("approved_at")) < _utc_time(grant["granted_at"])
+                    or _utc_time(approval.get("expires_at")) > _utc_time(grant["expires_at"])):
+                raise ValueError("Root approval does not match current delegation")
+        except (ValueError, OSError):
+            reasons.append("Root approval requires a valid current matching delegation")
 
 
 def approval_preview(project_root: Path, task_id: str) -> dict[str, object]:
@@ -547,6 +563,7 @@ def approval_preview(project_root: Path, task_id: str) -> dict[str, object]:
     )
     if reasons:
         raise ValueError("Cannot approve planned work: " + "; ".join(reasons))
+    grant_preview = delegation_preview(project_root, task_id)
     return {
         "task_id": metadata.get("id"),
         "spec_revision": spec_revision,
@@ -554,7 +571,8 @@ def approval_preview(project_root: Path, task_id: str) -> dict[str, object]:
         "artifact_digests": digests,
         "kepler_verdict_sha256": _sha256_file(kepler_path),
         "approval_path": str(_package_file(package, "approval.json")),
-        "prompt": "Present this exact reviewed package for explicit owner approval; terminal and agent-attested chat methods are available.",
+        "delegation": grant_preview,
+        "prompt": "Present this exact reviewed package for an explicit owner or validly delegated Root decision.",
     }
 
 
@@ -607,3 +625,103 @@ def attest_chat_approval(project_root: Path, task_id: str, reviewed_kepler_sha25
 
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+_GRANT_FIELDS = {"schema_version", "task_id", "grant_id", "granted_by", "delegated_to", "authority", "owner_chat_reference", "root_chat_reference", "granted_at", "expires_at", "status"}
+
+
+def _valid_chat_reference(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip() and len(value) <= 256 and not any(c in value for c in "\r\n")
+
+
+def _utc_time(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("Timestamp must be a UTC string")
+    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if result.tzinfo is None or result.utcoffset() != timedelta(0):
+        raise ValueError("Timestamp must be UTC")
+    return result
+
+
+def _read_grant(package: Path, task_id: str) -> tuple[dict[str, object], str]:
+    path = _package_file(package, "delegation.json")
+    try:
+        raw = path.read_bytes()
+        grant = json.loads(raw, object_pairs_hook=_unique_mvp_fields)
+        if not isinstance(grant, dict) or set(grant) != _GRANT_FIELDS or type(grant["schema_version"]) is not int or grant["schema_version"] != 1:
+            raise ValueError("Invalid delegation shape")
+        if grant["task_id"] != task_id or grant["granted_by"] != "human" or grant["delegated_to"] != "root" or grant["authority"] != "approve-reviewed-plan":
+            raise ValueError("Invalid delegation authority")
+        if not isinstance(grant["grant_id"], str) or str(uuid.UUID(grant["grant_id"])) != grant["grant_id"]:
+            raise ValueError("Invalid delegation ID")
+        if not _valid_chat_reference(grant["owner_chat_reference"]) or not _valid_chat_reference(grant["root_chat_reference"]) or grant["status"] not in ("active", "revoked"):
+            raise ValueError("Invalid delegation source or status")
+        start, end = _utc_time(grant["granted_at"]), _utc_time(grant["expires_at"])
+        if end <= start or end - start > timedelta(days=7):
+            raise ValueError("Invalid delegation duration")
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        raise ValueError("Invalid delegation evidence") from None
+    return grant, hashlib.sha256(raw).hexdigest()
+
+
+def _current_grant(package: Path, task_id: str) -> tuple[dict[str, object], str]:
+    grant, digest = _read_grant(package, task_id)
+    now = datetime.now(timezone.utc)
+    if grant["status"] != "active" or not _utc_time(grant["granted_at"]) <= now < _utc_time(grant["expires_at"]):
+        raise ValueError("Delegation is inactive, expired or not yet valid")
+    return grant, digest
+
+
+def delegation_preview(project_root: Path, task_id: str) -> dict[str, object]:
+    package = package_path(project_root, task_id)
+    errors = validate_task(project_root, task_id)
+    if errors or _load_json_object(_package_file(package, "task.json"), "task metadata").get("work_class") != "planned":
+        raise ValueError("Delegation requires a valid planned task")
+    path = package / "delegation.json"
+    if not path.exists() and not path.is_symlink():
+        return {"task_id": task_id, "authority": "approve-reviewed-plan", "state": "absent", "agent_attested": True}
+    try:
+        grant, digest = _read_grant(package, task_id)
+        try:
+            _current_grant(package, task_id)
+            state = "active"
+        except ValueError:
+            state = "revoked" if grant["status"] == "revoked" else ("expired" if _utc_time(grant["expires_at"]) <= datetime.now(timezone.utc) else "not-yet-valid")
+        return {"task_id": task_id, "authority": "approve-reviewed-plan", "state": state, "grant_id": grant["grant_id"], "grant_sha256": digest, "grant": grant, "agent_attested": True}
+    except ValueError:
+        return {"task_id": task_id, "authority": "approve-reviewed-plan", "state": "invalid", "agent_attested": True}
+
+
+def attest_root_delegation(project_root: Path, task_id: str, owner_chat_reference: str, root_chat_reference: str) -> dict[str, object]:
+    if not _valid_chat_reference(owner_chat_reference) or not _valid_chat_reference(root_chat_reference):
+        raise ValueError("Actual owner and Root source chat references are required")
+    preview = delegation_preview(project_root, task_id)
+    if preview["state"] not in {"absent", "revoked", "expired"}:
+        raise ValueError("Active or invalid delegation cannot be overwritten")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    grant = {"schema_version": 1, "task_id": task_id, "grant_id": str(uuid.uuid4()), "granted_by": "human", "delegated_to": "root", "authority": "approve-reviewed-plan", "owner_chat_reference": owner_chat_reference, "root_chat_reference": root_chat_reference, "granted_at": now.isoformat().replace("+00:00", "Z"), "expires_at": (now + timedelta(days=7)).isoformat().replace("+00:00", "Z"), "status": "active"}
+    _write_json_atomic(package_path(project_root, task_id) / "delegation.json", grant)
+    return delegation_preview(project_root, task_id)
+
+
+def revoke_root_delegation(project_root: Path, task_id: str, grant_id: str, owner_chat_reference: str) -> dict[str, object]:
+    package = package_path(project_root, task_id)
+    grant, _ = _current_grant(package, task_id)
+    if grant["grant_id"] != grant_id or grant["owner_chat_reference"] != owner_chat_reference:
+        raise ValueError("Grant ID or owner source does not match the current delegation")
+    grant["status"] = "revoked"
+    _write_json_atomic(package / "delegation.json", grant)
+    return delegation_preview(project_root, task_id)
+
+
+def attest_root_approval(project_root: Path, task_id: str, reviewed_kepler_sha256: str, grant_id: str, grant_sha256: str, root_chat_reference: str) -> Path:
+    preview = approval_preview(project_root, task_id)
+    grant, digest = _current_grant(package_path(project_root, task_id), task_id)
+    if (reviewed_kepler_sha256 != preview["kepler_verdict_sha256"] or grant_id != grant["grant_id"] or grant_sha256 != digest or root_chat_reference != grant["root_chat_reference"]):
+        raise ValueError("Reviewed package or delegation changed, or Root source does not match")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    expiry = min(now + timedelta(hours=24), _utc_time(grant["expires_at"]))
+    approval = {"schema_version": 1, "task_id": task_id, "spec_revision": preview["spec_revision"], "plan_revision": preview["plan_revision"], "artifact_digests": preview["artifact_digests"], "kepler_verdict_sha256": preview["kepler_verdict_sha256"], "approved": True, "approved_by": "root", "approval_method": "agent-attested-root-chat", "chat_reference": root_chat_reference, "approved_at": now.isoformat().replace("+00:00", "Z"), "expires_at": expiry.isoformat().replace("+00:00", "Z"), "grant_id": grant_id, "grant_sha256": digest}
+    path = Path(str(preview["approval_path"]))
+    _write_json_atomic(path, approval)
+    return path
