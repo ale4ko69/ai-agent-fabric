@@ -168,53 +168,72 @@ def connect(project_root: Path, *, create: bool = True) -> sqlite3.Connection:
     return connection
 
 
+def migrate_connection(connection: sqlite3.Connection, *, migration_timestamp: str | None = None) -> None:
+    """Apply migrations without committing the caller-owned transaction.
+
+    executescript commits before execution; complete statements are executed
+    individually so an updater can retain an exclusive database transaction.
+    The caller owns commit and rollback.
+    """
+    prior_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    statement = ""
+    for line in SCHEMA.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            connection.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise ValueError("Incomplete memory schema statement")
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
+    if "request_id" not in columns:
+        connection.execute("ALTER TABLE result_outbox ADD COLUMN request_id TEXT")
+    guard_columns = {row["name"] for row in connection.execute("PRAGMA table_info(guard_failures)")}
+    if "incident_id" not in guard_columns:
+        connection.execute("ALTER TABLE guard_failures ADD COLUMN incident_id TEXT NOT NULL DEFAULT 'legacy-incident'")
+    step_columns = {row["name"] for row in connection.execute("PRAGMA table_info(task_steps)")}
+    if "closure_artifact" not in step_columns:
+        connection.execute("ALTER TABLE task_steps ADD COLUMN closure_artifact TEXT")
+    if "closure_reason" not in step_columns:
+        connection.execute("ALTER TABLE task_steps ADD COLUMN closure_reason TEXT")
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS legacy_result_outbox ("
+        "original_id INTEGER PRIMARY KEY, idempotency_key TEXT NOT NULL, session_id TEXT NOT NULL, "
+        "agent TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "acknowledged_at TEXT, quarantined_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO legacy_result_outbox(original_id, idempotency_key, session_id, agent, payload_json, status, created_at, acknowledged_at, quarantined_at) "
+        "SELECT id, idempotency_key, session_id, agent, payload_json, status, created_at, acknowledged_at, COALESCE(?, CURRENT_TIMESTAMP) "
+        "FROM result_outbox WHERE request_id IS NULL", (migration_timestamp,)
+    )
+    connection.execute("DELETE FROM result_outbox WHERE request_id IS NULL")
+    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS result_outbox_request_id ON result_outbox(request_id) WHERE request_id IS NOT NULL")
+    if prior_version < 10:
+        connection.execute(
+            "INSERT OR IGNORE INTO socrates_chats(session_id, status, created_at) "
+            "SELECT id, 'awaiting-claim', COALESCE(?, CURRENT_TIMESTAMP) FROM sessions WHERE status='active'",
+            (migration_timestamp,),
+        )
+        connection.execute(
+            "UPDATE sessions SET status='awaiting-socrates-chat', updated_at=COALESCE(?, CURRENT_TIMESTAMP) "
+            "WHERE status='active' AND id IN (SELECT session_id FROM socrates_chats WHERE status='awaiting-claim')",
+            (migration_timestamp,),
+        )
+        connection.execute(
+            "UPDATE task_lifecycles SET next_action='awaiting-socrates-chat' "
+            "WHERE session_id IN (SELECT session_id FROM socrates_chats WHERE status='awaiting-claim')"
+        )
+    if prior_version < 11:
+        _migrate_task_lifecycle_states(connection)
+    if prior_version < 12:
+        _add_rollout_steps(connection)
+    connection.execute(f"PRAGMA user_version={MEMORY_SCHEMA_VERSION}")
+
+
 def initialize(project_root: Path) -> Path:
     connection = connect(project_root)
     try:
-        prior_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        connection.executescript(SCHEMA)
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
-        if "request_id" not in columns:
-            connection.execute("ALTER TABLE result_outbox ADD COLUMN request_id TEXT")
-        guard_columns = {row["name"] for row in connection.execute("PRAGMA table_info(guard_failures)")}
-        if "incident_id" not in guard_columns:
-            connection.execute("ALTER TABLE guard_failures ADD COLUMN incident_id TEXT NOT NULL DEFAULT 'legacy-incident'")
-        step_columns = {row["name"] for row in connection.execute("PRAGMA table_info(task_steps)")}
-        if "closure_artifact" not in step_columns:
-            connection.execute("ALTER TABLE task_steps ADD COLUMN closure_artifact TEXT")
-        if "closure_reason" not in step_columns:
-            connection.execute("ALTER TABLE task_steps ADD COLUMN closure_reason TEXT")
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS legacy_result_outbox ("
-            "original_id INTEGER PRIMARY KEY, idempotency_key TEXT NOT NULL, session_id TEXT NOT NULL, "
-            "agent TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, "
-            "acknowledged_at TEXT, quarantined_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-        )
-        connection.execute(
-            "INSERT OR IGNORE INTO legacy_result_outbox(original_id, idempotency_key, session_id, agent, payload_json, status, created_at, acknowledged_at) "
-            "SELECT id, idempotency_key, session_id, agent, payload_json, status, created_at, acknowledged_at "
-            "FROM result_outbox WHERE request_id IS NULL"
-        )
-        connection.execute("DELETE FROM result_outbox WHERE request_id IS NULL")
-        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS result_outbox_request_id ON result_outbox(request_id) WHERE request_id IS NOT NULL")
-        if prior_version < 10:
-            connection.execute(
-                "INSERT OR IGNORE INTO socrates_chats(session_id, status) "
-                "SELECT id, 'awaiting-claim' FROM sessions WHERE status='active'"
-            )
-            connection.execute(
-                "UPDATE sessions SET status='awaiting-socrates-chat', updated_at=CURRENT_TIMESTAMP "
-                "WHERE status='active' AND id IN (SELECT session_id FROM socrates_chats WHERE status='awaiting-claim')"
-            )
-            connection.execute(
-                "UPDATE task_lifecycles SET next_action='awaiting-socrates-chat' "
-                "WHERE session_id IN (SELECT session_id FROM socrates_chats WHERE status='awaiting-claim')"
-            )
-        if prior_version < 11:
-            _migrate_task_lifecycle_states(connection)
-        if prior_version < 12:
-            _add_rollout_steps(connection)
-        connection.execute(f"PRAGMA user_version={MEMORY_SCHEMA_VERSION}")
+        migrate_connection(connection)
         connection.commit()
     finally:
         connection.close()

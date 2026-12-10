@@ -1,5 +1,6 @@
 import argparse
 import copy
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -72,7 +73,7 @@ class ProjectInstallTest(unittest.TestCase):
             self.assertTrue((release / "skills/project-entry/SKILL.md").is_file())
             self.assertTrue((release / "skills/new-product/SKILL.md").is_file())
             self.assertTrue((release / "adapters/codex-project/agents/socrates.toml").is_file())
-            with sqlite3.connect(target / ".agent-fabric/memory.db") as connection:
+            with closing(sqlite3.connect(target / ".agent-fabric/memory.db")) as connection:
                 self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], MEMORY_SCHEMA_VERSION)
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
             context = distribution.project_context(target, global_home)

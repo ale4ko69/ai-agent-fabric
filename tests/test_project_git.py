@@ -275,6 +275,28 @@ class ProjectGitTest(unittest.TestCase):
         project_git.apply_project_git_plan(self.project, env, plan)
         self.assertEqual(project_git.project_git_plan(self.project, env, paths)["status"], "already-covered")
 
+    def test_exclude_replacement_and_rollback_sync_the_directory_after_mutation(self) -> None:
+        original = self.exclude.read_bytes()
+        replacement = original + b"/generated\n"
+        observations = []
+        def record_sync(directory):
+            observations.append((directory, self.exclude.read_bytes() if self.exclude.exists() else None,
+                                 self.exclude.with_name("exclude.lock").exists()))
+        with mock.patch.object(project_git, "_sync_directory", side_effect=record_sync):
+            project_git._replace_excludes(self.exclude, original, replacement, lambda: None)
+            project_git._replace_excludes(self.exclude, replacement, None, lambda: None)
+        self.assertEqual(observations[0], (self.exclude.parent, replacement, False))
+        self.assertEqual(observations[1], (self.exclude.parent, None, True))
+        self.assertEqual(observations[2], (self.exclude.parent, None, False))
+
+    def test_exclude_directory_sync_failure_is_not_reported_as_success(self) -> None:
+        original = self.exclude.read_bytes()
+        replacement = original + b"/generated\n"
+        with mock.patch.object(project_git, "_sync_directory", side_effect=OSError("directory sync failed")):
+            with self.assertRaisesRegex(OSError, "directory sync failed"):
+                project_git._replace_excludes(self.exclude, original, replacement, lambda: None)
+        self.assertEqual(self.exclude.read_bytes(), replacement)
+
     def test_source_cleanup_help_is_available_without_project_runtime(self) -> None:
         command = [
             sys.executable, "-I", "-S", "-B", str(SOURCE / "scripts/run-fabric.py"),

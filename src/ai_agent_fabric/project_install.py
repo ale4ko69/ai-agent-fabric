@@ -477,9 +477,13 @@ def observe_runtime_git_ownership(
         for name in [PROJECT_RECEIPT, LAUNCHER, registry, manifest_path]
     }
     if launcher_sha256 is None:
-        expected_launcher = _launcher(project, project / release, ownership[manifest_path]).encode("utf-8")
-        launcher_sha256 = hashlib.sha256(expected_launcher).hexdigest()
-    if ownership[LAUNCHER] != launcher_sha256:
+        expected = {
+            hashlib.sha256(_launcher(project, project / release, ownership[manifest_path], transaction_guard=guard).encode("utf-8")).hexdigest()
+            for guard in (False, True)
+        }
+    else:
+        expected = {launcher_sha256}
+    if ownership[LAUNCHER] not in expected:
         raise ValueError(f"Project launcher differs from the supported Fabric template: {LAUNCHER}")
     return _runtime_exclude_paths(install_files), ownership
 
@@ -515,8 +519,13 @@ def restrict_runtime_command(args: Any, project_root: Path) -> None:
         args.home = Path(record["fabric_home"])
 
 
-def _launcher(project: Path, release: Path, manifest_hash: str) -> str:
+def _launcher(project: Path, release: Path, manifest_hash: str, *, transaction_guard: bool = True) -> str:
     """До импорта runtime проверить закреплённый release stdlib-кодом, включая чужой bytecode."""
+    guard = (
+        'if os.path.lexists(project / ".agent-fabric/project-update.json"):\n'
+        '    raise SystemExit("Project runtime update is incomplete; use the trusted source recovery command")\n'
+        if transaction_guard else ""
+    )
     return f'''import sys
 
 if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
@@ -532,7 +541,7 @@ project = Path({str(project)!r})
 release = Path({str(release)!r})
 home = project / ".agent-fabric/runtime"
 launcher = project / {LAUNCHER!r}
-if Path(os.path.abspath(__file__)) != launcher:
+{guard}if Path(os.path.abspath(__file__)) != launcher:
     raise SystemExit("Project runtime launcher cannot be relocated")
 for path in [*reversed(launcher.parents), launcher, *reversed(release.parents), release, *release.rglob("*")]:
     info = path.lstat()

@@ -18,7 +18,8 @@ from ai_agent_fabric.__main__ import main
 from ai_agent_fabric.distribution import install_release, onboard_project
 from ai_agent_fabric.entrypoints import archive_completed_task, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from ai_agent_fabric.harness import flush_guard_traces, record_checkpoint
-from ai_agent_fabric.memory import MEMORY_SCHEMA_VERSION, acknowledge_result, attest_new_product_mvp_approval, claim_socrates_chat, initialize, mark_request_dispatched, pending_requests, record, submit_request, submit_result
+from ai_agent_fabric.memory import MEMORY_SCHEMA_VERSION, acknowledge_result, attest_new_product_mvp_approval, claim_socrates_chat, initialize, migrate_connection, mark_request_dispatched, pending_requests, record, submit_request, submit_result
+from ai_agent_fabric.project_update import _exclusive_memory, _memory_logical_digest, _memory_state
 from ai_agent_fabric.release_journal import project_journal, release_notes
 from ai_agent_fabric.socrates import record_guard_failure, record_harness_signal, resolve_guard, transition_step
 from ai_agent_fabric.task_specs import approval_preview, attest_chat_approval, attest_root_delegation, attest_root_approval, revoke_root_delegation, create_task, implementation_readiness, new_product_mvp_preview, validate_task, workflow_steps
@@ -97,6 +98,71 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
         transition_step(self.project, task, "intake", "done", evidence, "classified")
         with self.assertRaisesRegex(PermissionError, "MVP owner approval"):
             transition_step(self.project, task, "discovery", "done", evidence, "grant alone is insufficient")
+
+    def test_legacy_migration_keeps_exclusive_transaction_and_can_roll_back(self) -> None:
+        database = self.project / ".agent-fabric/memory.db"
+        shutil.copyfile(SOURCE_ROOT / "tests/fixtures/fabric-0.1.31-memory.sqlite", database)
+        with closing(sqlite3.connect(database, timeout=0)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("BEGIN EXCLUSIVE")
+            migrate_connection(connection)
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], MEMORY_SCHEMA_VERSION)
+            with closing(sqlite3.connect(database, timeout=0)) as concurrent:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    concurrent.execute("SELECT * FROM sessions").fetchall()
+            connection.rollback()
+        with closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
+
+    def test_update_lock_is_held_after_migration_commit_until_close(self) -> None:
+        database = self.project / ".agent-fabric/memory.db"
+        shutil.copyfile(SOURCE_ROOT / "tests/fixtures/fabric-0.1.31-memory.sqlite", database)
+        snapshot = _memory_state(self.project)
+        with _exclusive_memory(self.project, snapshot) as connection:
+            migrate_connection(connection)
+            connection.commit()
+            with closing(sqlite3.connect(database, timeout=0)) as concurrent:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    concurrent.execute("SELECT * FROM sessions").fetchall()
+        with closing(sqlite3.connect(database, timeout=0)) as concurrent:
+            self.assertEqual(concurrent.execute("PRAGMA user_version").fetchone()[0], MEMORY_SCHEMA_VERSION)
+
+    def test_logical_digest_distinguishes_types_and_survives_rollback(self) -> None:
+        database = self.project / ".agent-fabric/memory.db"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("CREATE TABLE digest_probe(value)")
+            connection.execute("INSERT INTO digest_probe VALUES (?)", (1,))
+            connection.commit()
+            original = _memory_logical_digest(connection)
+            connection.execute("BEGIN EXCLUSIVE")
+            connection.execute("UPDATE digest_probe SET value=?", ("1",))
+            self.assertNotEqual(_memory_logical_digest(connection), original)
+            connection.rollback()
+            self.assertEqual(_memory_logical_digest(connection), original)
+
+    def test_legacy_orphan_migration_retries_with_the_same_journaled_timestamp(self) -> None:
+        database = self.project / ".agent-fabric/memory.db"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("DROP TABLE result_outbox")
+            connection.execute("CREATE TABLE result_outbox (id INTEGER PRIMARY KEY, idempotency_key TEXT, session_id TEXT, agent TEXT, payload_json TEXT, status TEXT, created_at TEXT, acknowledged_at TEXT, request_id TEXT)")
+            connection.execute("INSERT INTO result_outbox VALUES (1, 'orphan', 'legacy', 'dev', '{}', 'pending', '2020-01-01 00:00:00', NULL, NULL)")
+            connection.execute("PRAGMA user_version=13")
+            connection.commit()
+            timestamp = "2026-01-02 03:04:05"
+            connection.execute("BEGIN EXCLUSIVE")
+            migrate_connection(connection, migration_timestamp=timestamp)
+            first = _memory_logical_digest(connection)
+            self.assertEqual(connection.execute("SELECT quarantined_at FROM legacy_result_outbox WHERE original_id=1").fetchone()[0], timestamp)
+            connection.rollback()
+            connection.execute("BEGIN EXCLUSIVE")
+            migrate_connection(connection, migration_timestamp=timestamp)
+            self.assertEqual(_memory_logical_digest(connection), first)
+            connection.rollback()
 
     def test_release_0131_database_upgrades_and_preserves_waiting_lifecycle(self) -> None:
         package = create_task(self.project, "Legacy task", "planned", "legacy-task")
