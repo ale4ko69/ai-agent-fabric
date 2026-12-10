@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fabric project data snapshot version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "captured_at", "sources"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "captured_at": {"type": "string", "format": "date-time"},
+    "sources": {
+      "type": "object", "additionalProperties": false,
+      "required": ["project", "tasks", "lifecycle", "guards", "roles", "health", "harness"],
+      "properties": {
+        "project": {"$ref": "#/$defs/projectSource"},
+        "tasks": {"$ref": "#/$defs/tasksSource"},
+        "lifecycle": {"$ref": "#/$defs/lifecycleSource"},
+        "guards": {"$ref": "#/$defs/guardsSource"},
+        "roles": {"$ref": "#/$defs/rolesSource"},
+        "health": {"$ref": "#/$defs/healthSource"},
+        "harness": {"$ref": "#/$defs/harnessSource"}
+      }
+    }
+  },
+  "$defs": {
+    "source": {
+      "type": "object", "required": ["status", "observed_at", "data", "reason"],
+      "properties": {
+        "status": {"enum": ["available", "unavailable", "unsupported", "error", "unknown"]},
+        "observed_at": {"type": ["string", "null"], "format": "date-time"},
+        "data": {}, "reason": {"type": ["string", "null"], "pattern": "^[a-z0-9_]+$"}
+      },
+      "additionalProperties": false,
+      "allOf": [{"if": {"properties": {"status": {"const": "available"}}}, "then": {"properties": {"reason": {"type": "null"}, "data": {"not": {"type": "null"}}}}, "else": {"properties": {"data": {"type": "null"}}}}]
+    },
+    "projectSource": {"allOf": [{"$ref": "#/$defs/source"}, {"properties": {"data": {"anyOf": [{"type": "null"}, {"type": "object", "additionalProperties": false, "required": ["name", "binding_status", "client", "release", "update_available"], "properties": {"name": {"type": "string"}, "binding_status": {"const": "bound"}, "client": {"type": "string"}, "release": {"type": "string"}, "update_available": {"type": "boolean"}}}]}}}]},
+    "tasksSource": {"allOf": [{"$ref": "#/$defs/source"}, {"properties": {"data": {"anyOf": [{"type": "null"}, {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["id", "title", "work_class"], "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "work_class": {"type": "string"}}}}]}}}]},
+    "lifecycleSource": {"allOf": [{"$ref": "#/$defs/source"}, {"properties": {"data": {"anyOf": [{"type": "null"}, {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["task_id", "status", "next_action", "recorded_at"], "properties": {"task_id": {"type": "string"}, "status": {"type": ["string", "null"]}, "next_action": {"type": ["string", "null"]}, "recorded_at": {"type": ["string", "null"]}}}}]}}}]},
+    "guardsSource": {"allOf": [{"$ref": "#/$defs/source"}, {"properties": {"data": {"anyOf": [{"type": "null"}, {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["task_id", "kind", "status", "recorded_at"], "properties": {"task_id": {"type": "string"}, "kind": {"enum": ["failure", "outcome", "resolution"]}, "status": {"type": ["string", "null"]}, "recorded_at": {"type": ["string", "null"]}}}}]}}}]},
+    "rolesSource": {"allOf": [{"$ref": "#/$defs/source"}, {"properties": {"data": {"anyOf": [{"type": "null"}, {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["id", "persona", "purpose", "activation", "capabilities"], "properties": {"id": {"type": "string"}, "persona": {"type": "string"}, "purpose": {"type": "string"}, "activation": {"type": "string"}, "capabilities": {"type": "array", "items": {"type": "string"}}}}}]}}}]},
+    "healthSource": {"allOf": [{"$ref": "#/$defs/source"}, {"properties": {"data": {"anyOf": [{"type": "null"}, {"type": "object", "additionalProperties": false, "required": ["memory_schema", "release_present"], "properties": {"memory_schema": {"enum": ["current", "migration-required", "missing"]}, "release_present": {"type": "boolean"}}}]}}}]},
+    "harnessSource": {"allOf": [{"$ref": "#/$defs/source"}, {"properties": {"data": {"anyOf": [{"type": "null"}, {"type": "object", "additionalProperties": false, "required": ["snapshot_start", "snapshot_end", "snapshot_sha256", "generated_at"], "properties": {"snapshot_start": {"type": "integer", "minimum": 0}, "snapshot_end": {"type": "integer", "minimum": 0}, "snapshot_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "generated_at": {"type": "string", "format": "date-time"}}}]}}}]}
+  }
+}

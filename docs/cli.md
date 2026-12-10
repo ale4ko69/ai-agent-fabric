@@ -1,5 +1,30 @@
 # CLI operations
 
+### Project data snapshot
+
+`project data <project> --json` returns the version-1 project data snapshot from
+the selected, validated project binding and pinned release. A release lacking
+`schemas/project-data-v1.schema.json` is reported as unsupported; this command
+does not update a release, create memory, or fall back to another installation.
+The schema specifies the field whitelist and source-specific status and reason
+codes. A snapshot is recorded state, not proof of current agent activity; capture
+times are not source freshness or cross-source atomicity guarantees.
+
+The first implementation exposes validated project metadata, active task metadata,
+the selected release's role catalog and a Harness signal-window summary. Lifecycle,
+guards and health return `unsupported` until a portable no-write memory reader can
+guarantee that SQLite and WAL sidecars are not created or modified. Unknown data
+is never substituted with an empty list. Raw prompts, chat identities, arbitrary
+paths, signal content and unrestricted artifacts are excluded.
+
+The `project` group comes from the validated profile and binding; `tasks` from
+active task metadata; `roles` from the pinned release's agent profiles; and
+`harness` from the project-local retrospective signal window. Each group carries
+its own observation time and error status. The schema also reserves the approved
+shapes for `lifecycle`, `guards`, and `health` without claiming those sources are
+available on this implementation. A missing Harness signal log is unavailable;
+an existing empty log represents an empty recorded window.
+
 Use the installed `ai-agent-fabric` launcher for a user-level binding. Replace
 `ai-agent-fabric` in task examples with
 `python -I -S -B <project>/.agent-fabric/runtime/bin/ai-agent-fabric.py` for a
