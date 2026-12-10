@@ -4,7 +4,7 @@ Use the installed `ai-agent-fabric` launcher for a user-level binding. Replace
 `ai-agent-fabric` in task examples with
 `python -I -S -B <project>/.agent-fabric/runtime/bin/ai-agent-fabric.py` for a
 project-only binding. Use the selected trusted source wrapper for the explicit
-source installation or Git cleanup shown below.
+source installation, project-only update or Git cleanup shown below.
 Use `--help` after any command for its exact arguments. A path named `<project>` is
 the selected repository; `--home` selects a Fabric installation where supported.
 `--json` selects structured output and does not itself make an operation read-only.
@@ -39,8 +39,26 @@ The launcher pins this target, local home and release; it cannot dispatch
 Existing local workflow CLI operations remain available. Dormant project persona
 profiles are prepared in the release; no Desktop plugin or automatic Socrates handoff
 is supplied.
-`client_activation` is `none`. There is no project-only update, rollback or uninstall
-command; interrupted state blocks reinstall and requires manual inspection.
+`client_activation` is `none`. There is no project-only uninstall command.
+
+### Project-only update and recovery
+
+From the trusted target-release checkout, preview and apply use a source runner;
+the old pinned launcher cannot perform the update:
+
+```bash
+python -I -S -B scripts/run-fabric.py project update <target> --source . --preview --json
+python -I -S -B scripts/run-fabric.py project update <target> --source . --apply --expected-preview-sha256 <preview_sha256> --offline-confirmed --json
+python -I -S -B scripts/run-fabric.py project recover <target> --source . --preview --json
+python -I -S -B scripts/run-fabric.py project recover <target> --source . --repair --expected-preview-sha256 <preview_sha256> --offline-confirmed --json
+python -I -S -B scripts/run-fabric.py project recover <target> --source . --rollback --expected-preview-sha256 <preview_sha256> --offline-confirmed --json
+```
+
+Review the exact preview and maintain a fully offline project throughout update or
+recovery. The recovery preview requires the same trusted source; rollback is only
+available while memory still matches the recorded pre-update state. See the
+[project-only update and recovery limitations](global-distribution.md#updating-a-project-only-runtime),
+including cases that require manual inspection.
 
 ### Separate project Codex adapter
 

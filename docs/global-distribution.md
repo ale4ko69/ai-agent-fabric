@@ -343,9 +343,10 @@ cleanup after installing its adapter if the previous cleanup covered the runtime
 
 ## Update policy
 
-These update, rollback and repair operations apply to projects bound to the
-user-level distribution. A project-only installation has no supported release
-update, rollback or uninstall command. Git cleanup is an independent operation
+These distribution update, rollback and repair operations apply to projects bound
+to the user-level distribution. Project-only runtime updates use the separate
+[source-runner update and recovery](#updating-a-project-only-runtime) lifecycle.
+There is no project-only uninstall command. Git cleanup is an independent operation
 that keeps the same project-only release.
 
 1. A new Fabric version is installed beside existing releases.
@@ -385,6 +386,58 @@ For a target release that supports maintenance policy, update preview also repor
 project-local policy disposition. An existing policy is preserved; an absent policy
 remains absent and maintenance defaults to deny. Updating does not enable maintenance
 or rewrite a project overlay. A project owner opts in separately.
+
+## Updating a project-only runtime
+
+An existing project-only installation, including release 0.1.31, is updated from
+the **trusted source checkout of the target release**. The source digest detects
+changes between preview and apply; it is not a signature and does not establish
+the source's authenticity. Run the source checkout's Python entry with isolation,
+not the installed legacy launcher:
+
+```text
+python -I -S -B scripts/run-fabric.py project update <project> --source . --preview --json
+python -I -S -B scripts/run-fabric.py project update <project> --source . --apply --expected-preview-sha256 <digest> --offline-confirmed --json
+```
+
+Before applying, close all clients, processes and automation that can access this
+project's Fabric runtime, local memory, or managed links. Keep them closed until
+the update or recovery completes. Process inspection and SQLite exclusion detect
+some conflicts; they cannot prevent a legacy process from starting after inspection.
+The explicit offline confirmation is an operational precondition. The operation
+checks ownership and compatibility, preserves project contracts and user files,
+and updates only an already-installed owned Codex adapter. Desktop discovery and
+claim/restore remain unverified. A project without that adapter does not acquire it.
+
+If interrupted, preserve the journal and the same trusted source checkout. Preview
+the observed state, then select forward repair or, only while the database still
+matches the recorded pre-update state and the update is not committed, rollback:
+
+```text
+python -I -S -B scripts/run-fabric.py project recover <project> --source . --preview --json
+python -I -S -B scripts/run-fabric.py project recover <project> --source . --repair --expected-preview-sha256 <digest> --offline-confirmed --json
+python -I -S -B scripts/run-fabric.py project recover <project> --source . --rollback --expected-preview-sha256 <digest> --offline-confirmed --json
+```
+
+Recovery validates the old and new records and compares the SQLite logical state
+with journaled pre/post digests. It lets SQLite itself handle a hot rollback journal;
+it never restores an old database over later data. Rollback is refused after a
+committed update or incompatible memory migration. Unexplained paths, changed
+preimages, an existing Git exclusion lock, incomplete ownership evidence, and
+unsupported process inspection require manual inspection rather than deletion.
+In particular, a crash after a staged file is created but before its ownership
+evidence is durable cannot be recovered automatically. A truncation to an exact
+expected prefix is indistinguishable from interrupted writing; the offline window
+must include recovery. The project-local update lock remains as an owned file after
+completion, allowing operating-system locks to serialize later updates safely. If a
+crash leaves only completed cleanup markers after the journal was removed, the same
+recovery preview and repair operation verifies the installed runtime and removes
+only those matching markers.
+
+Linux process inspection requires an unfiltered `/proc` mounted at its root and the
+initial host PID namespace. Filtered mounts, nested PID namespaces and ambiguous or
+inaccessible visibility stop the operation; run it from an appropriate host context.
+Process inspection remains a snapshot and does not replace the offline window.
 
 ## Client adapter decision record
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -164,6 +165,27 @@ def project_git_plan(
     }
 
 
+def _sync_directory(directory: Path) -> None:
+    """Persist directory entries where the host filesystem supports fsync."""
+    if os.name == "nt":
+        return
+    unsupported = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError as error:
+        if error.errno in unsupported:
+            return
+        raise
+    try:
+        try:
+            os.fsync(descriptor)
+        except OSError as error:
+            if error.errno not in unsupported:
+                raise
+    finally:
+        os.close(descriptor)
+
+
 def _replace_excludes(
     exclude: Path, previous: bytes | None, replacement: bytes | None,
     verify: Callable[[], None],
@@ -189,17 +211,21 @@ def _replace_excludes(
                 raise ValueError("Git exclusion lock ownership changed")
             if replacement is None:
                 exclude.unlink()
+                _sync_directory(exclude.parent)
             else:
                 os.replace(lock, exclude)
                 published = True
+                _sync_directory(exclude.parent)
         finally:
             if not published:
                 stream.close()
                 try:
-                    if os.path.samestat(lock_stat, lock.lstat()):
-                        lock.unlink()
+                    current = lock.lstat()
                 except FileNotFoundError:
-                    pass
+                    current = None
+                if current is not None and os.path.samestat(lock_stat, current):
+                    lock.unlink()
+                    _sync_directory(exclude.parent)
 
 
 def apply_project_git_plan(

@@ -4,6 +4,7 @@ import argparse
 from dataclasses import asdict
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 from .clients import detect_client
@@ -20,6 +21,7 @@ from .entrypoints import archive_completed_task, recover_unicode_package, restor
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
 from .socrates import record_guard_failure, record_harness_signal, resolve_guard, transition_step
 from .project_install import install_project, project_install_preview, restrict_runtime_command
+from .project_update import project_update_preview as project_only_update_preview, project_recovery_preview, update_project_only, repair_project_only, rollback_project_only
 from .project_git_cleanup import apply_project_git_cleanup, project_git_cleanup_preview
 from .release_journal import project_journal, release_notes
 from .codex_project import codex_project_preview, codex_project_status, install_codex_project
@@ -367,6 +369,25 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_install_mode.add_argument("--apply", action="store_true")
     project_install.add_argument("--expected-preview-sha256")
     project_install.add_argument("--json", action="store_true")
+    project_update = project_sub.add_parser("update", help="Preview or update a project-only runtime from trusted source")
+    project_update.add_argument("target")
+    project_update.add_argument("--source", required=True)
+    update_mode = project_update.add_mutually_exclusive_group(required=True)
+    update_mode.add_argument("--preview", action="store_true")
+    update_mode.add_argument("--apply", action="store_true")
+    project_update.add_argument("--expected-preview-sha256")
+    project_update.add_argument("--offline-confirmed", action="store_true")
+    project_update.add_argument("--json", action="store_true")
+    project_recover = project_sub.add_parser("recover", help="Preview or recover a pending project-only update")
+    project_recover.add_argument("target")
+    project_recover.add_argument("--source", required=True)
+    recovery_mode = project_recover.add_mutually_exclusive_group(required=True)
+    recovery_mode.add_argument("--preview", action="store_true")
+    recovery_mode.add_argument("--repair", action="store_true")
+    recovery_mode.add_argument("--rollback", action="store_true")
+    project_recover.add_argument("--expected-preview-sha256")
+    project_recover.add_argument("--offline-confirmed", action="store_true")
+    project_recover.add_argument("--json", action="store_true")
     git_cleanup = project_sub.add_parser("git-cleanup", help="Preview or apply local Git exclusions for an existing project installation")
     git_cleanup.add_argument("target")
     git_cleanup_mode = git_cleanup.add_mutually_exclusive_group(required=True)
@@ -766,6 +787,28 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
                     if args.apply else codex_project_preview(args.target)
                 )
         except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "project" and args.project_command in {"update", "recover"}:
+        if not project_bootstrap:
+            parser.error("Project update and recovery require python -I -S -B scripts/run-fabric.py from trusted source")
+        applying = not args.preview
+        if applying and (not args.expected_preview_sha256 or not args.offline_confirmed):
+            parser.error("Apply or recovery requires --expected-preview-sha256 and --offline-confirmed")
+        if args.preview and (args.expected_preview_sha256 is not None or args.offline_confirmed):
+            parser.error("Preview does not accept an apply digest or offline confirmation")
+        try:
+            if args.project_command == "update":
+                result = (update_project_only(args.target, args.source, expected_preview_sha256=args.expected_preview_sha256,
+                                              offline_confirmed=args.offline_confirmed) if applying else
+                          project_only_update_preview(args.target, args.source))
+            elif args.preview:
+                result = project_recovery_preview(args.target, args.source)
+            else:
+                operation = repair_project_only if args.repair else rollback_project_only
+                result = operation(args.target, args.source, expected_preview_sha256=args.expected_preview_sha256,
+                                   offline_confirmed=args.offline_confirmed)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
             parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "project" and args.project_command == "git-cleanup":
