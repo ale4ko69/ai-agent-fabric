@@ -28,6 +28,17 @@ neither action alters the immutable request payload.
 
 Artifact references are normalized identifiers with no absolute path or `..` segment.
 
+For Codex, a handoff also identifies the verified project and canonical technical
+role. Each receiving specialist invokes the pinned launcher's read-only `project
+agent-context <project-root> --role <role> --json` before task work. It applies
+only common instructions and its own section under the higher-priority role and
+gate contracts. It stops on lookup errors or ambiguity, and reports role and
+overlay digest without copying instruction text into the outbox. A permitted
+one-off Root delegation uses this same read-only lookup, without task claim or
+memory writes. For the real Socrates chat, the role is `orchestrator` and the
+lookup happens after identity verification and claim. A report or generated prompt
+does not itself prove actual Desktop discovery or behavioral compliance.
+
 ## Result envelope
 
 `delegation-result.schema.json` binds its target role, session, and `request_id` to one

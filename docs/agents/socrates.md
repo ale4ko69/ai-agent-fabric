@@ -13,6 +13,13 @@ implementation and independent review through specialists and records transition
 when their gate evidence is present. See [entry and restore](../workflow.md#entry-and-restore-discipline)
 and the [delegation contract](../delegation.md).
 
+For a bound Codex project, after identity verification and claim and before task
+work, run the pinned launcher's `project agent-context <project-root> --role
+orchestrator --json`. Follow common instructions and the orchestrator section only
+under higher-priority client and Fabric contracts. Stop on failure or ambiguity;
+report the role and overlay digest without disclosing instruction text. Pass the
+verified project and canonical role to each specialist and require its own lookup.
+
 Before inventorying or adapting a source mechanism, Socrates records a scope filter:
 `baseline`, `optional-pack`, or `excluded`. An excluded mechanism is not a gap, plan
 item, delegation input, or implementation candidate. It can return only through an

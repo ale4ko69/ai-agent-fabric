@@ -1,5 +1,45 @@
 # Project profiles
 
+## Codex agent-specific overlay
+
+The bound project owns `.agent-fabric/project-overlay.md`. A legacy overlay with
+no agent block remains entirely common instructions. For role-specific additions,
+place one optional block in that file, with standalone delimiters and canonical
+technical role IDs, for example:
+
+```markdown
+<!-- fabric:agent-instructions begin -->
+<!-- fabric:agent orchestrator begin -->
+Project-specific guidance for Socrates.
+<!-- fabric:agent orchestrator end -->
+<!-- fabric:agent review begin -->
+Project-specific guidance for Athena.
+<!-- fabric:agent review end -->
+<!-- fabric:agent-instructions end -->
+```
+
+The other canonical IDs are `explore`, `plan`, `opponent`, `dev`, `validation`
+and `maintenance`. Only whitespace and non-nested role sections belong inside the
+block; duplicates, unknown roles, malformed or unbalanced delimiters are errors.
+The pinned launcher's `project agent-context <project-root> --role <role> --json`
+returns the original common text outside the block, only the requested role's text,
+and the SHA-256 of the original overlay bytes. No section means an empty string.
+Reads do not rewrite the file. Existing instructions remain common until an owner
+deliberately moves them; no automatic migration infers their intended audience.
+
+The owner or authorized task executor reads the current file, edits only the
+intended section, preserves other bytes, and reviews the diff. Stop and reconcile
+if the file changes concurrently; this procedure is not atomic compare-and-swap.
+Project-local storage does not imply Git exclusion: the target project's Git policy
+still determines whether the file is tracked. Never store project text in shared
+release profiles or installed persona files.
+
+Overlay prose has lower priority than system/client instructions, immutable Fabric
+role authority and gates, and approved scope. It grants no tools or permissions.
+Receivers reject observed conflicts and report them; free-form text cannot be
+mechanically proven conflict-free. Desktop discovery and actual application remain
+unverified until an independent real-client behavioral check is performed.
+
 Each bound target repository contains `.agent-fabric/profile.json`. It is the only
 place for repository-specific operating rules and integrations. Canonical agent
 semantics live in the pinned Fabric release at `core/agent-profiles.json`; target
