@@ -12,7 +12,7 @@ from .bootstrap import bash_install_plan, install_bash
 from .installer import load_project_profile, resolve_project_command
 from .environment import detect_environment
 from .memory import acknowledge_result, attest_new_product_mvp_approval, claim_socrates_chat, initialize, mark_request_dispatched, pending_requests, pending_results, quarantined_results, record, restore as restore_memory, start_session, submit_request, submit_result
-from .task_specs import approve_planned_task, approval_preview, archive_task, attest_chat_approval, create_task, implementation_readiness, new_product_mvp_preview, require_new_product_client, validate_task
+from .task_specs import approve_planned_task, approval_preview, archive_task, attest_chat_approval, attest_root_delegation, revoke_root_delegation, attest_root_approval, delegation_preview, create_task, implementation_readiness, new_product_mvp_preview, require_new_product_client, validate_task
 from .harness import close_retrospective, flush_guard_traces, health_report, record_checkpoint, resume_snapshot, retrospective_input
 from .maintenance import apply_candidate, candidate_digest, inspect_operation, preview_candidate, parse_candidate, _safe_path
 from .socrates import diagnose
@@ -216,6 +216,21 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     spec_chat.add_argument("--reviewed-kepler-sha256", required=True)
     spec_chat.add_argument("--chat-reference", required=True)
     spec_chat.add_argument("--home", type=Path, default=default_fabric_home())
+    for name in ("delegation-preview", "attest-root-delegation", "revoke-root-delegation", "attest-root-approval"):
+        command = spec_sub.add_parser(name, help="Inspect or record a task-scoped, agent-attested Root delegation")
+        command.add_argument("target", type=Path)
+        command.add_argument("task_id")
+        command.add_argument("--home", type=Path, default=default_fabric_home())
+        command.add_argument("--json", action="store_true")
+        if name in {"attest-root-delegation", "revoke-root-delegation"}:
+            command.add_argument("--owner-chat-reference", required=True)
+        if name in {"attest-root-delegation", "attest-root-approval"}:
+            command.add_argument("--root-chat-reference", required=True)
+        if name in {"revoke-root-delegation", "attest-root-approval"}:
+            command.add_argument("--grant-id", required=True)
+        if name == "attest-root-approval":
+            command.add_argument("--grant-sha256", required=True)
+            command.add_argument("--reviewed-kepler-sha256", required=True)
     spec_archive = spec_sub.add_parser("archive")
     spec_archive.add_argument("target", type=Path)
     spec_archive.add_argument("task_id")
@@ -564,6 +579,17 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     elif args.command == "spec" and args.spec_command == "attest-chat-approval":
         require_bound_project(args.target, args.home)
         print(attest_chat_approval(args.target, args.task_id, args.reviewed_kepler_sha256, args.chat_reference))
+    elif args.command == "spec" and args.spec_command in {"delegation-preview", "attest-root-delegation", "revoke-root-delegation", "attest-root-approval"}:
+        require_bound_project(args.target, args.home)
+        if args.spec_command == "delegation-preview":
+            result = delegation_preview(args.target, args.task_id)
+        elif args.spec_command == "attest-root-delegation":
+            result = attest_root_delegation(args.target, args.task_id, args.owner_chat_reference, args.root_chat_reference)
+        elif args.spec_command == "revoke-root-delegation":
+            result = revoke_root_delegation(args.target, args.task_id, args.grant_id, args.owner_chat_reference)
+        else:
+            result = {"approval_path": str(attest_root_approval(args.target, args.task_id, args.reviewed_kepler_sha256, args.grant_id, args.grant_sha256, args.root_chat_reference)), "agent_attested": True}
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "spec" and args.spec_command == "archive":
         require_bound_project(args.target, args.home)
         print(archive_task(args.target, args.task_id, args.reason))

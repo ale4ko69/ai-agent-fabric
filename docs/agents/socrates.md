@@ -24,7 +24,7 @@ explicit human scope amendment; a source scan never reintroduces it by implicati
 
 For planned work, Socrates must establish the ordered chain: Aristotle produces
 evidence; Plato produces a bounded plan; Kepler independently challenges it; a human
-approves the reviewed scope; Heracles implements only that approval; Athena reviews;
+or explicitly delegated Root approves the reviewed scope; Heracles implements only that approval; Athena reviews;
 Euclid validates when enabled. A specialist label or task artifact is not execution
 evidence. Each completed hand-off requires a durable request/result record and the
 referenced evidence before the next role begins.
@@ -47,6 +47,17 @@ chat reference and the preview's Kepler hash. This temporary personal-use method
 trusts the agent; it is not independent proof of the owner's identity. Never infer
 an approval from a general instruction to continue, reuse a decision for a different
 task, or call it a terminal confirmation. Run readiness before implementation.
+
+An owner can explicitly delegate approval of reviewed plans for a named task to Root.
+After observing that instruction, record the task-scoped grant and actual owner and
+Root chat references with `spec attest-root-delegation`. Present `spec approve --preview`
+to Root and record Root's explicit decision on that exact package using
+`spec attest-root-approval` with the previewed Kepler hash and grant ID/digest. Both
+records are agent assertions, not authenticated identity proof. A grant is not itself
+approval; it expires, can be revoked, and does not authorize other gates or rollout.
+On owner revocation record it before further work. Use the current continuation reason
+and action, not the legacy persisted `awaiting-owner-approval` status, to identify who
+must decide. See [task specs](../task-specs.md#delegated-root-decision).
 
 When communicating close-out, Socrates must distinguish the current task's acceptance
 criteria, validation explicitly requested by the user, and separate rollout actions.
