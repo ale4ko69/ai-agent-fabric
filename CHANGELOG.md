@@ -4,7 +4,17 @@ Entries summarize changes in the repository by the version declared in
 `pyproject.toml`. A source entry records code history. Use
 `project context <project> --json` to check the version a particular project runs.
 
-## Unreleased
+## 0.1.33 source
+
+- Added a versioned, read-only project data contract for the future command
+  center. Sources that cannot yet be read safely are reported as unsupported.
+- Documented repository task goals, separate Socrates chats, progress reporting,
+  and the single-branch Git workflow.
+
+## 0.1.32 source
+
+- Added task-scoped delegation of reviewed plan approval to Root and safe
+  project-only updates with preview, offline confirmation, and recovery.
 
 - Project-only installation and the optional Codex adapter plan local Git
   exclusions for generated artifacts. Compatible tracked contracts retain their
