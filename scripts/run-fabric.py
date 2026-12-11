@@ -9,7 +9,10 @@ state-changing command.
 import sys
 
 
-PROJECT_BOOTSTRAP = sys.argv[1:2] == ["project"] and sys.argv[2:3] in (["install"], ["git-cleanup"], ["update"], ["recover"])
+PROJECT_BOOTSTRAP = sys.argv[1:2] == ["project"] and sys.argv[2:3] in (
+    ["install"], ["git-cleanup"], ["update"], ["recover"],
+    ["codex-migrate"], ["codex-migration-recover"],
+)
 if PROJECT_BOOTSTRAP:
     if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
         raise SystemExit(f"project {sys.argv[2]} requires python -I -S -B scripts/run-fabric.py")

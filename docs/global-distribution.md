@@ -267,11 +267,11 @@ is claimed.
 ### Optional project adapter stage
 
 After runtime installation, `project codex-install` has its own read-only preview and
-explicit digest-bound apply. The scoped launcher creates relative native symlinks:
+explicit digest-bound apply. The scoped launcher installs individual persona files
+and creates two relative native symlinks:
 
 ```text
-.codex/agents
-  -> ../.agent-fabric/runtime/releases/<version>/adapters/codex-project/agents
+.codex/agents/<persona>.toml
 .agents/skills/agent-fabric-project
   -> ../../.agent-fabric/runtime/releases/<version>/skills/project-entry
 .agents/skills/agent-fabric-new-product
@@ -284,14 +284,33 @@ Personas are `socrates`, `aristotle`, `plato`, `kepler`, `heracles`, `athena`,
 manifest hashing, not during client activation. The adapter stage never modifies
 the release, runtime ownership, binding or task memory.
 
-Any existing `.codex` blocks this stage; no config, instruction or agent merging is
-performed. Existing unrelated `.agents/skills` entries remain untouched, and all
-parents must be ordinary owned directories. A pending local ownership record is
-written before link creation; failure leaves it and any partial paths for explicit
-manual inspection. There is no junction/copy/elevation fallback.
+Existing `.codex` configuration, instructions and unrelated agents remain untouched.
+An existing ordinary persona file is backed up under a unique `.user-backup.N` name
+before replacement, and the result lists backup paths. Existing unrelated
+`.agents/skills` entries remain untouched, and parents must be ordinary directories.
+A pending record and per-step intent/completion journal are written around changes.
+After an interruption use `project codex-recover <project> --preview --json`, then
+apply its digest with `--apply --expected-preview-sha256 <digest>`. Recovery verifies
+completed object identities and stops for inspection if a step has an ambiguous result
+or an observed object has changed. There is no junction or elevation fallback.
 
-Successful file installation means the expected native symlinks can be read and
-resolved by the runtime. It does not attest app discovery or a separate Socrates
+For an intact legacy adapter using the directory link, use the trusted source runner's
+`project codex-migrate <project> --preview --json`, then apply the reviewed digest
+with `--apply --expected-preview-sha256 <digest> --offline-confirmed`. Close clients
+before apply. An interrupted migration has its own `project codex-migration-recover`
+preview and `--repair` or `--rollback` actions. A damaged release or ambiguous Git
+ownership requires inspection rather than automatic migration.
+The Git visibility check covers representative foreign-agent names and concrete
+numeric backup names for each Fabric persona. Positive wildcard ignore rules in
+applicable local, Git metadata or global ignore files require owner reconciliation:
+future user filenames are unconstrained, so the check cannot safely infer that a
+wildcard is irrelevant. This can require reconciliation for an unrelated rule.
+The check cannot prove every future filename visible under all Git configuration.
+After migration, check the actual user files and backups with `git check-ignore`
+and `git status` under the project's own Git rules.
+
+Successful file installation means the expected agent files and native skill links
+can be observed by the runtime. It does not attest app discovery or a separate Socrates
 chat. Both Desktop discovery and claim/restore remain `unverified`. Root can only
 transfer manually to a real separate chat using its actual Desktop thread ID; if
 identity or exact reopening is unavailable, stop. No fictitious Desktop API or
@@ -320,15 +339,15 @@ is incomplete, inspect the remaining files and receipts before recovery.
 At the root of a supported Git worktree, Fabric uses escaped, anchored rules
 in Git's local `info/exclude`. The runtime inventory lists each generated file
 under `.agent-fabric/runtime/` individually, plus its receipt, `memory.db` and
-the exact `-journal`, `-wal` and `-shm` sidecars. The adapter inventory lists the
-three exact link paths and its pending and final receipts. These rules leave
+the exact `-journal`, `-wal` and `-shm` sidecars. The adapter inventory lists
+individual generated persona paths, the two skill links and its pending and final receipts. These rules leave
 unrelated files under the runtime directory, editable project contracts, task
 packages, sibling skills and existing user changes subject to their prior Git
 rules.
 
 The preview accounts for existing effective rules, tracked and staged generated
 paths, and the scope of the exclusion file. Existing effective rules can be reused.
-A tracked or staged conflict, higher-precedence rule that prevents a safe exclusion,
+A tracked or staged generated-state conflict, higher-precedence rule that prevents a safe exclusion,
 or proposed change to a shared linked-worktree exclusion file stops the operation.
 A supported submodule uses its own Git metadata. A non-Git target needs no exclusion
 write. Fabric preserves existing exclusion bytes, tracked settings, the index and
@@ -346,8 +365,10 @@ cleanup after installing its adapter if the previous cleanup covered the runtime
 These distribution update, rollback and repair operations apply to projects bound
 to the user-level distribution. Project-only runtime updates use the separate
 [source-runner update and recovery](#updating-a-project-only-runtime) lifecycle.
-There is no project-only uninstall command. Git cleanup is an independent operation
-that keeps the same project-only release.
+`project codex-uninstall` separately previews and removes the owned Codex adapter,
+backing up locally modified persona files and preserving existing backups. This is
+not a project runtime uninstall. Git cleanup is an independent operation that keeps
+the same project-only release.
 
 1. A new Fabric version is installed beside existing releases.
 2. Its immutable release manifest declares the exact local-memory schema and minimum

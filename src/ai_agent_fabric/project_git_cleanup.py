@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 from .clients import detect_client
 from .codex_project import PENDING, RECEIPT, adapter_git_paths, codex_project_status
 from .environment import detect_environment
-from .project_git import apply_project_git_plan, project_git_plan
+from .project_git import _git, apply_project_git_plan, project_git_plan
 from .project_install import (
     DIGEST_PATTERN, RUNTIME_DIRECTORY, _check_case_alias, _digest, checked_directory,
     load_project_installation, observe_runtime_git_ownership,
@@ -20,6 +21,11 @@ def _observe_installation(project: Path, version: str) -> tuple[list[str], dict[
     adapter = codex_project_status(project)
     adapter_paths = adapter_git_paths(version)
     if adapter["file_installation"] == "installed":
+        record = json.loads((project / RECEIPT).read_bytes())
+        adapter_paths = adapter_git_paths(version, schema_version=record["schema_version"])
+        if record["schema_version"] == 2 and os.path.lexists(project / ".git"):
+            indexed = {os.fsdecode(value) for value in _git(project, detect_environment(), "ls-files", "--cached", "-z").split(b"\0") if value}
+            adapter_paths = [path for path in adapter_paths if path not in indexed]
         for relative in adapter_paths:
             _check_case_alias(project / relative)
         paths.extend(adapter_paths)

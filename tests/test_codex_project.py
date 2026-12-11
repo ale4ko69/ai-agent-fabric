@@ -62,9 +62,9 @@ class CodexProjectTest(unittest.TestCase):
             first = codex_project.codex_project_preview(self.project)
             second = codex_project.codex_project_preview(self.project)
         self.assertEqual(first, second)
-        self.assertEqual(first["files"], [codex_project.RECEIPT])
-        self.assertEqual(first["transient_paths"], [codex_project.PENDING])
-        self.assertEqual(len(first["links"]), 3)
+        self.assertEqual(len(first["files"]), 8)
+        self.assertTrue(all(item["before"] is None for item in first["files"]))
+        self.assertEqual(len(first["links"]), 2)
         self.assertEqual(first["desktop_discovery"], "unverified")
         self.assertEqual(first["claim_restore"], "unverified")
         self.assertFalse((self.project / ".codex").exists())
@@ -121,7 +121,7 @@ class CodexProjectTest(unittest.TestCase):
         ):
             result = self.apply_adapter()
         self.assertEqual(result["file_installation"], "installed")
-        self.assertEqual(result["links_observed"], 3)
+        self.assertEqual(result["links_observed"], 2)
         for name in codex_project.PERSONAS.values():
             profile = self.project / ".codex/agents" / f"{name}.toml"
             self.assertFalse(profile.is_symlink())
@@ -160,8 +160,8 @@ class CodexProjectTest(unittest.TestCase):
         for name in ("config.toml", "AGENTS.md", "instructions.md"):
             (codex / name).write_bytes(b"owner")
         (codex / "agents").mkdir()
-        with self.assertRaises(FileExistsError):
-            codex_project.codex_project_preview(self.project)
+        preview = codex_project.codex_project_preview(self.project)
+        self.assertTrue(all(item["before"] is None for item in preview["files"]))
         self.assertEqual((codex / "config.toml").read_bytes(), b"owner")
         self.assertFalse((self.project / codex_project.PENDING).exists())
 
@@ -208,18 +208,18 @@ class CodexProjectTest(unittest.TestCase):
     def test_native_link_denial_is_precise_and_leaves_pending_ownership(self) -> None:
         preview = codex_project.codex_project_preview(self.project)
         with mock.patch.object(codex_project.os, "symlink", side_effect=PermissionError("native links unavailable")):
-            with self.assertRaisesRegex(OSError, "No copy, junction or elevation fallback"):
+            with self.assertRaisesRegex(OSError, "native links unavailable"):
                 codex_project.install_codex_project(self.project, expected_preview_sha256=preview["preview_sha256"])
         self.assertTrue((self.project / codex_project.PENDING).is_file())
         self.assertFalse((self.project / codex_project.RECEIPT).exists())
-        self.assertFalse(os.path.lexists(self.project / ".codex/agents"))
+        self.assertTrue((self.project / ".codex/agents").is_dir())
         self.assertEqual(codex_project.codex_project_status(self.project)["file_installation"], "incomplete")
         with self.assertRaises(FileExistsError):
             codex_project.codex_project_preview(self.project)
 
     def test_unobservable_or_replaced_links_never_claim_app_discovery(self) -> None:
         self.apply_adapter()
-        link = self.project / ".codex/agents"
+        link = self.project / ".agents/skills/agent-fabric-project"
         if os.name == "nt":
             link.rmdir()
         else:
@@ -237,14 +237,13 @@ class CodexProjectTest(unittest.TestCase):
         config = self.project / ".codex/config.toml"
         config.write_bytes(b"owner changes")
         status = codex_project.codex_project_status(self.project)
-        self.assertEqual(status["file_installation"], "invalid")
-        self.assertIn("Unmanaged config", status["error"])
+        self.assertEqual(status["file_installation"], "installed")
         self.assertEqual(config.read_bytes(), b"owner changes")
 
     def test_failed_link_observation_during_apply_reports_incomplete(self) -> None:
         preview = codex_project.codex_project_preview(self.project)
         with mock.patch.object(codex_project.os, "readlink", return_value="../../outside"):
-            with self.assertRaisesRegex(OSError, "incomplete at .codex/agents"):
+            with self.assertRaisesRegex(OSError, "Codex install incomplete"):
                 codex_project.install_codex_project(self.project, expected_preview_sha256=preview["preview_sha256"])
         self.assertEqual(codex_project.codex_project_status(self.project)["file_installation"], "incomplete")
 
