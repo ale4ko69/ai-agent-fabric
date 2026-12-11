@@ -4,6 +4,13 @@ Entries summarize changes in the repository by the version declared in
 `pyproject.toml`. A source entry records code history. Use
 `project context <project> --json` to check the version a particular project runs.
 
+## 0.1.34 source
+
+- Added role-specific project overlay instructions while preserving common
+  project guidance.
+- Preserved existing Codex agents and configuration during project adapter
+  installation, updates, and removal.
+
 ## 0.1.33 source
 
 - Added a versioned, read-only project data contract for the future command

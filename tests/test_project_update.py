@@ -55,7 +55,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(self.database.read_bytes(), before)
         self.assertFalse((self.project / project_update.UPDATE_JOURNAL).exists())
         self.assertEqual(preview["from_release"], "0.1.31")
-        self.assertEqual(preview["to_release"], "0.1.33")
+        self.assertEqual(preview["to_release"], "0.1.34")
         self.assertEqual(preview["memory"]["schema_version"], 13)
         with self.assertRaisesRegex(ValueError, "preview changed"):
             project_update.update_project_only(self.project, SOURCE, expected_preview_sha256="0" * 64, offline_confirmed=True)
@@ -82,7 +82,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         result = self._apply(self._preview())
         self.assertEqual(result["status"], "updated")
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
-        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.33")
+        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.34")
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
@@ -254,7 +254,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(sum(name.startswith(project_update.UPDATE_DIRECTORY + "/") and not name.endswith("/") for name in removed), len(preview["files"]))
         self.assertTrue({p.relative_to(self.project).as_posix() for p in terminal}.issubset(set(removed)))
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
-        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.33")
+        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.34")
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
@@ -293,4 +293,4 @@ class HistoricalProjectOnlyUpdateTest(unittest.TestCase):
                 result = project_update.update_project_only(project, SOURCE,
                     expected_preview_sha256=plan["preview_sha256"], offline_confirmed=True)
             self.assertEqual(result["status"], "updated")
-            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.33")
+            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.34")
