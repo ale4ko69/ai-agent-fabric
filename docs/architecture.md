@@ -170,10 +170,12 @@ configuration remains solely under `.agent-fabric`.
 
 The separate project-only runtime has `client_activation: none`, even with `--client
 codex`. Client markers do not authorize any client write. A subsequent, separately
-previewed `project codex-install` creates a relative directory link at
-`.codex/agents`, two relative links under `.agents/skills` for project entry and New
-Product, and local ownership. It requires an absent `.codex` and free skill link
-names. The adapter preserves the release, runtime receipt, binding and task database.
+previewed `project codex-install` installs individual persona files in an ordinary
+`.codex/agents` directory, creates two relative links under `.agents/skills` for
+project entry and New Product, and records local ownership and baseline hashes.
+Existing configuration and unrelated agents are preserved; colliding ordinary files
+are backed up before replacement. The adapter preserves the release, runtime receipt,
+binding and task database.
 
 Adapter file installation, Desktop discovery, and real-chat claim/restore are distinct
 states. Only the first is filesystem-testable here; both Desktop states remain

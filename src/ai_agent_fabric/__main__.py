@@ -388,6 +388,23 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_recover.add_argument("--expected-preview-sha256")
     project_recover.add_argument("--offline-confirmed", action="store_true")
     project_recover.add_argument("--json", action="store_true")
+    codex_migrate = project_sub.add_parser("codex-migrate", help="Preview or migrate a verified legacy Codex adapter")
+    codex_migrate.add_argument("target")
+    codex_migrate_mode = codex_migrate.add_mutually_exclusive_group(required=True)
+    codex_migrate_mode.add_argument("--preview", action="store_true")
+    codex_migrate_mode.add_argument("--apply", action="store_true")
+    codex_migrate.add_argument("--expected-preview-sha256")
+    codex_migrate.add_argument("--offline-confirmed", action="store_true")
+    codex_migrate.add_argument("--json", action="store_true")
+    codex_migration_recover = project_sub.add_parser("codex-migration-recover", help="Recover or roll back an interrupted Codex migration")
+    codex_migration_recover.add_argument("target")
+    codex_migration_mode = codex_migration_recover.add_mutually_exclusive_group(required=True)
+    codex_migration_mode.add_argument("--preview", action="store_true")
+    codex_migration_mode.add_argument("--repair", action="store_true")
+    codex_migration_mode.add_argument("--rollback", action="store_true")
+    codex_migration_recover.add_argument("--expected-preview-sha256")
+    codex_migration_recover.add_argument("--offline-confirmed", action="store_true")
+    codex_migration_recover.add_argument("--json", action="store_true")
     git_cleanup = project_sub.add_parser("git-cleanup", help="Preview or apply local Git exclusions for an existing project installation")
     git_cleanup.add_argument("target")
     git_cleanup_mode = git_cleanup.add_mutually_exclusive_group(required=True)
@@ -402,6 +419,20 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_codex_mode.add_argument("--apply", action="store_true")
     project_codex_install.add_argument("--expected-preview-sha256")
     project_codex_install.add_argument("--json", action="store_true")
+    project_codex_uninstall = project_sub.add_parser("codex-uninstall", help="Preview or remove the owned project-local Codex adapter")
+    project_codex_uninstall.add_argument("target")
+    project_codex_uninstall_mode = project_codex_uninstall.add_mutually_exclusive_group(required=True)
+    project_codex_uninstall_mode.add_argument("--preview", action="store_true")
+    project_codex_uninstall_mode.add_argument("--apply", action="store_true")
+    project_codex_uninstall.add_argument("--expected-preview-sha256")
+    project_codex_uninstall.add_argument("--json", action="store_true")
+    project_codex_recover = project_sub.add_parser("codex-recover", help="Preview or resume an interrupted Codex adapter operation")
+    project_codex_recover.add_argument("target")
+    project_codex_recover_mode = project_codex_recover.add_mutually_exclusive_group(required=True)
+    project_codex_recover_mode.add_argument("--preview", action="store_true")
+    project_codex_recover_mode.add_argument("--apply", action="store_true")
+    project_codex_recover.add_argument("--expected-preview-sha256")
+    project_codex_recover.add_argument("--json", action="store_true")
     project_codex_status = project_sub.add_parser("codex-status", help="Observe owned local Codex links without claiming app discovery")
     project_codex_status.add_argument("target")
     project_codex_status.add_argument("--json", action="store_true")
@@ -780,7 +811,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     elif args.command == "distribution" and args.distribution_command == "disable-codex-skills":
         disable_codex_skills(args.home)
         print("Legacy direct Codex skill links removed.")
-    elif args.command == "project" and args.project_command in {"codex-install", "codex-status"}:
+    elif args.command == "project" and args.project_command in {"codex-install", "codex-status", "codex-uninstall", "codex-recover"}:
         if project_runtime is None:
             parser.error("Use the pinned project-local Python launcher for Codex project adapter commands")
         try:
@@ -791,10 +822,40 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
                     parser.error("--apply requires --expected-preview-sha256 from a reviewed adapter preview")
                 if args.preview and args.expected_preview_sha256 is not None:
                     parser.error("--expected-preview-sha256 is valid only with --apply")
-                result = (
-                    install_codex_project(args.target, expected_preview_sha256=args.expected_preview_sha256)
-                    if args.apply else codex_project_preview(args.target)
-                )
+                if args.project_command == "codex-uninstall":
+                    from .codex_coexist import uninstall, uninstall_preview
+                    result = uninstall(args.target, expected_preview_sha256=args.expected_preview_sha256) if args.apply else uninstall_preview(args.target)
+                elif args.project_command == "codex-recover":
+                    from .codex_coexist import recover, recovery_preview
+                    result = recover(args.target, expected_preview_sha256=args.expected_preview_sha256) if args.apply else recovery_preview(args.target)
+                else:
+                    result = (
+                        install_codex_project(args.target, expected_preview_sha256=args.expected_preview_sha256)
+                        if args.apply else codex_project_preview(args.target)
+                    )
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "project" and args.project_command in {"codex-migrate", "codex-migration-recover"}:
+        if not project_bootstrap:
+            parser.error("Codex migration requires the trusted source runner")
+        applying = not args.preview
+        if applying and (not args.expected_preview_sha256 or not args.offline_confirmed):
+            parser.error("Apply or recovery requires --expected-preview-sha256 and --offline-confirmed")
+        if args.preview and (args.expected_preview_sha256 is not None or args.offline_confirmed):
+            parser.error("Preview does not accept an apply digest or offline confirmation")
+        try:
+            from .project_update import (project_codex_migration_preview, migrate_project_codex,
+                                         project_codex_migration_recovery_preview, project_codex_migration_recover,
+                                         rollback_project_codex_migration)
+            if args.project_command == "codex-migrate":
+                result = migrate_project_codex(args.target, expected_preview_sha256=args.expected_preview_sha256, offline_confirmed=True) if applying else project_codex_migration_preview(args.target)
+            elif args.preview:
+                result = project_codex_migration_recovery_preview(args.target)
+            elif args.rollback:
+                result = rollback_project_codex_migration(args.target, expected_preview_sha256=args.expected_preview_sha256, offline_confirmed=True)
+            else:
+                result = project_codex_migration_recover(args.target, expected_preview_sha256=args.expected_preview_sha256, offline_confirmed=True)
         except (OSError, ValueError) as error:
             parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)

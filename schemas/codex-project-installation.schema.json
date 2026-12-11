@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Project-local Codex symbolic-link ownership",
+  "title": "Project-local Codex adapter ownership",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -9,7 +9,7 @@
     "directories", "links", "desktop_discovery", "claim_restore"
   ],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {"enum": [1, 2]},
     "mode": {"const": "codex-project"},
     "client": {"const": "codex"},
     "project_root": {"type": "string", "minLength": 1},
@@ -24,15 +24,13 @@
     "claim_restore": {"const": "unverified"},
     "directories": {
       "type": "array",
-      "minItems": 1,
-      "maxItems": 3,
+      "maxItems": 4,
       "uniqueItems": true,
-      "items": {"enum": [".codex", ".agents", ".agents/skills"]},
-      "contains": {"const": ".codex"}
+      "items": {"enum": [".codex", ".codex/agents", ".agents", ".agents/skills"]}
     },
     "links": {
       "type": "array",
-      "minItems": 3,
+      "minItems": 2,
       "maxItems": 3,
       "uniqueItems": true,
       "description": "Runtime additionally verifies release identity, exact source/target pairing and native symlink observations.",
@@ -52,6 +50,18 @@
           "kind": {"const": "directory"}
         }
       }
+    },
+    "files": {
+      "type": "array", "minItems": 8, "maxItems": 8, "uniqueItems": true,
+      "items": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"],
+        "properties": {"path": {"enum": [".codex/agents/socrates.toml", ".codex/agents/aristotle.toml", ".codex/agents/plato.toml", ".codex/agents/kepler.toml", ".codex/agents/heracles.toml", ".codex/agents/athena.toml", ".codex/agents/euclid.toml", ".codex/agents/metis.toml"]},
+          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}}
     }
-  }
+  },
+  "allOf": [
+    {"if": {"properties": {"schema_version": {"const": 1}}},
+     "then": {"not": {"required": ["files"]}, "properties": {"directories": {"contains": {"const": ".codex"}, "maxItems": 3, "items": {"enum": [".codex", ".agents", ".agents/skills"]}}, "links": {"minItems": 3}}}},
+    {"if": {"properties": {"schema_version": {"const": 2}}},
+     "then": {"required": ["files"], "properties": {"links": {"maxItems": 2, "items": {"properties": {"path": {"enum": [".agents/skills/agent-fabric-project", ".agents/skills/agent-fabric-new-product"]}}}}}}}
+  ]
 }

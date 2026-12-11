@@ -17,6 +17,7 @@ from . import distribution
 from .agent_profiles import default_profiles
 from .clients import detect_client
 from .codex_project import AGENT_DIRECTORY, PERSONAS, PENDING, RECEIPT, _links, codex_project_status, render_project_agents
+from .codex_journal import EVENTS as CODEX_EVENTS
 from .environment import detect_environment
 from .gates import default_gates
 from .memory import MEMORY_SCHEMA_VERSION
@@ -31,6 +32,7 @@ UPDATE_DIRECTORY = ".agent-fabric/project-update"
 UPDATE_LOCK = ".agent-fabric/project-update.lock"
 UPDATE_COMMITTED = ".agent-fabric/project-update-committed.json"
 UPDATE_CLEAN = ".agent-fabric/project-update-clean.json"
+UPDATE_AGENT_STAGE = ".agent-fabric/project-update-agent-stage-"
 # Windows byte-range locks are mandatory even for other handles in this process.
 # Lock well beyond the small ownership record so its bytes remain readable.
 UPDATE_LOCK_OFFSET = 1 << 40
@@ -38,6 +40,30 @@ UPDATE_LOCK_OFFSET = 1 << 40
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _agent_update_stage_name(name: str) -> str:
+    return UPDATE_AGENT_STAGE + _sha(name.encode("utf-8")) + ".json"
+
+
+def _assert_agent_git_visibility(project: Path, backups: list[str]) -> None:
+    """Reject Git-hidden user files and the exact backup names to be written."""
+    from .project_git import _ignore_matches
+    markers = (project / ".git", *(parent / ".git" for parent in project.parents))
+    if not any(os.path.lexists(path) for path in markers):
+        return
+    managed = {f"{persona}.toml" for persona in PERSONAS.values()}
+    agents = project / ".codex/agents"
+    paths = list(backups)
+    if os.path.lexists(agents) and stat.S_ISDIR(agents.lstat().st_mode) and not getattr(agents, "is_junction", lambda: False)():
+        for item in agents.iterdir():
+            if item.name not in managed and not item.name.endswith((".fabric-update.tmp", ".fabric-new")):
+                paths.append(item.relative_to(project).as_posix())
+    if not paths:
+        return
+    matches = _ignore_matches(project, detect_environment(), sorted(set(paths)))
+    if any(pattern and not pattern.startswith("!") for _, pattern in matches.values()):
+        raise ValueError("Git hides a user agent or required backup; owner reconciliation required")
 
 
 def _lock_bytes(project: Path) -> bytes:
@@ -308,7 +334,7 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
     source = checked_directory(source_root)
     if not distribution._source_owns_installer(source):
         raise ValueError("Use the source runner belonging to the selected trusted checkout")
-    reserved = (UPDATE_JOURNAL, UPDATE_DIRECTORY, UPDATE_COMMITTED, UPDATE_CLEAN, PENDING)
+    reserved = (UPDATE_JOURNAL, UPDATE_DIRECTORY, UPDATE_COMMITTED, UPDATE_CLEAN, PENDING, CODEX_EVENTS, CODEX_MIGRATION)
     for name in reserved:
         _check_case_alias(project / name)
     if any(os.path.lexists(project / name) for name in reserved):
@@ -321,9 +347,21 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
         raise ValueError(f"Codex adapter ownership conflict: {adapter}")
     adapter_owned = adapter["file_installation"] == "installed"
     adapter_digest = None
+    adapter_record = None
+    agent_files = []
     if adapter_owned:
         _check_path(project / RECEIPT, owned=True)
-        adapter_digest = _sha((project / RECEIPT).read_bytes())
+        adapter_bytes = (project / RECEIPT).read_bytes()
+        adapter_digest = _sha(adapter_bytes)
+        adapter_record = json.loads(adapter_bytes.decode("utf-8"))
+        if adapter_record["schema_version"] == 2:
+            from .codex_files import observe_file, backup_name
+            for entry in adapter_record["files"]:
+                path = project / entry["path"]
+                observed = observe_file(path)
+                backup = backup_name(path).relative_to(project).as_posix() if observed is not None and observed["sha256"] != entry["sha256"] else None
+                agent_files.append({"path": entry["path"], "old": observed, "backup": backup})
+            _assert_agent_git_visibility(project, [item["backup"] for item in agent_files if item["backup"]])
     version = distribution._source_version(source)
     distribution._validate_version(version)
     if not _portable_component(version) or version == receipt["fabric_release"]:
@@ -350,14 +388,20 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
                     f"{RUNTIME_DIRECTORY}/installation.json", LAUNCHER]
     if adapter_owned:
         record_paths.append(RECEIPT)
-        record_paths.extend(link["path"] for link in _links(receipt["fabric_release"]))
+        record_paths.extend(link["path"] for link in adapter_record["links"])
+        record_paths.extend(entry["path"] for entry in agent_files)
     temporary_paths = [name + ".fabric-update.tmp" for name in record_paths]
+    agent_stage_paths = [_agent_update_stage_name(item["path"]) for item in agent_files]
+    for name in agent_stage_paths:
+        _check_case_alias(project / name)
+        if os.path.lexists(project / name):
+            raise ValueError(f"Update staging evidence path already exists: {name}")
     for relative in temporary_paths:
         _check_case_alias(project / relative)
         if os.path.lexists(project / relative):
             raise ValueError(f"Update temporary path already exists: {relative}")
     planned_paths = [*_runtime_exclude_paths(files), UPDATE_JOURNAL, UPDATE_DIRECTORY, UPDATE_LOCK,
-                     UPDATE_COMMITTED, UPDATE_CLEAN, *temporary_paths]
+                     UPDATE_COMMITTED, UPDATE_CLEAN, *temporary_paths, *agent_stage_paths]
     git = project_git_plan(project, environment, planned_paths, reserved=(RUNTIME_DIRECTORY,))
     stat = project.stat()
     plan = {
@@ -368,8 +412,9 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
         "source_sha256": source_digest, "manifest_sha256": manifest_hash,
         "old_hashes": old_hashes, "binding_sha256": _sha(old_binding.read_bytes()),
         "adapter": {"state": adapter["file_installation"], "receipt_sha256": adapter_digest,
-                    "old_links": _links(receipt["fabric_release"]) if adapter_owned else [],
-                    "new_links": _links(version) if adapter_owned else []},
+                    "old_links": adapter_record["links"] if adapter_owned else [],
+                    "new_links": (_links(version)[1:] if adapter_owned and adapter_record["schema_version"] == 2 else _links(version)) if adapter_owned else [],
+                    **({"agent_files": agent_files} if adapter_owned and adapter_record["schema_version"] == 2 else {})},
         "memory": {**memory, "to_schema": MEMORY_SCHEMA_VERSION,
                    "migration_required": memory["schema_version"] < MEMORY_SCHEMA_VERSION,
                    "rollback_limit": "refuse if migrated memory exceeds the old release"},
@@ -434,6 +479,15 @@ def _target_records(project: Path, plan: dict[str, Any], release_files: dict[str
             raise ValueError("Old adapter receipt does not match journal identity")
         adapter.update({"fabric_release": plan["to_release"], "release_manifest_sha256": plan["manifest_sha256"],
                         "preview_sha256": plan["preview_sha256"], "links": plan["adapter"]["new_links"]})
+        if adapter["schema_version"] == 2:
+            prefix = f"{RUNTIME_DIRECTORY}/releases/{plan['to_release']}/{AGENT_DIRECTORY}"
+            updated = []
+            for entry in adapter["files"]:
+                name = entry["path"]
+                data = release_files[f"{prefix}/{PurePosixPath(name).name}"]
+                updated.append({"path": name, "sha256": _sha(data)})
+                result[name] = data
+            adapter["files"] = updated
         validate_codex_project_installation(adapter)
         result[RECEIPT] = _json_bytes(adapter)
     return result
@@ -487,14 +541,22 @@ def _prepare_journal(project: Path, source: Path, plan: dict[str, Any],
     records = {}
     for name, data in sorted(target.items()):
         path = project / name
-        _check_path(path, owned=True)
-        old = path.read_bytes()
+        observation = next((item["old"] for item in plan["adapter"].get("agent_files", []) if item["path"] == name), "not-agent")
+        if observation is None:
+            if os.path.lexists(path):
+                raise ValueError(f"Missing agent appeared before journal preparation: {name}")
+            old = None
+        else:
+            _check_path(path, owned=True)
+            old = path.read_bytes()
         expected = plan["binding_sha256"] if name == ".agent-fabric/fabric-binding.json" else (
             plan["adapter"]["receipt_sha256"] if name == RECEIPT else plan["old_hashes"].get(name)
         )
-        if _sha(old) != expected:
+        if expected is None and isinstance(observation, dict):
+            expected = observation["sha256"]
+        if (None if old is None else _sha(old)) != expected:
             raise ValueError(f"Owned record changed before journal preparation: {name}")
-        records[name] = {"old": base64.b64encode(old).decode("ascii"),
+        records[name] = {"old": None if old is None else base64.b64encode(old).decode("ascii"),
                          "new": base64.b64encode(data).decode("ascii")}
     old_manifest = project / RUNTIME_DIRECTORY / "releases" / plan["from_release"] / "release-manifest.json"
     _check_path(old_manifest, owned=True)
@@ -558,11 +620,27 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
         raise ValueError("Invalid journal memory digest")
     adapter = plan["adapter"]
     has_adapter = adapter["state"] == "installed"
-    if adapter["state"] not in {"installed", "absent", "unmanaged"} or adapter["old_links"] != (_links(old_version) if has_adapter else []) or adapter["new_links"] != (_links(new_version) if has_adapter else []):
+    agents = adapter.get("agent_files")
+    v2 = has_adapter and agents is not None
+    expected_old_links = (_links(old_version)[1:] if v2 else _links(old_version)) if has_adapter else []
+    expected_new_links = (_links(new_version)[1:] if v2 else _links(new_version)) if has_adapter else []
+    if adapter["state"] not in {"installed", "absent", "unmanaged"} or adapter["old_links"] != expected_old_links or adapter["new_links"] != expected_new_links:
         raise ValueError("Invalid journal adapter inventory")
+    if v2:
+        canonical = {f".codex/agents/{persona}.toml" for persona in PERSONAS.values()}
+        if not isinstance(agents, list) or len(agents) != len(canonical) or {entry.get("path") for entry in agents} != canonical:
+            raise ValueError("Invalid agent update inventory")
+        for entry in agents:
+            if set(entry) != {"path", "old", "backup"} or (entry["old"] is not None and (not isinstance(entry["old"], dict) or set(entry["old"]) != {"device", "inode", "mode", "size", "sha256"})):
+                raise ValueError("Invalid agent observation")
+            backup = entry["backup"]
+            if backup is not None and (not isinstance(backup, str) or not backup.startswith(entry["path"] + ".user-backup.") or not backup.removeprefix(entry["path"] + ".user-backup.").isdigit()):
+                raise ValueError("Invalid agent backup path")
     expected_paths = {PROJECT_RECEIPT, ".agent-fabric/fabric-binding.json", f"{RUNTIME_DIRECTORY}/installation.json", LAUNCHER}
     if has_adapter:
         expected_paths.add(RECEIPT)
+        if v2:
+            expected_paths.update(entry["path"] for entry in agents)
     if not isinstance(payload["records"], dict) or set(payload["records"]) != expected_paths:
         raise ValueError("Unexpected journal record paths")
     def decode(value: Any) -> bytes:
@@ -576,10 +654,12 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
     for name, pair in payload["records"].items():
         if not isinstance(pair, dict) or set(pair) != {"old", "new"}:
             raise ValueError("Invalid journal record pair")
-        old_records[name], new_records[name] = decode(pair["old"]), decode(pair["new"])
+        old_records[name], new_records[name] = (None if pair["old"] is None else decode(pair["old"])), decode(pair["new"])
         expected = plan["binding_sha256"] if name == ".agent-fabric/fabric-binding.json" else (
             adapter["receipt_sha256"] if name == RECEIPT else plan["old_hashes"].get(name))
-        if _sha(old_records[name]) != expected:
+        if expected is None and v2:
+            expected = next((item["old"]["sha256"] for item in agents if item["path"] == name and item["old"] is not None), None)
+        if (None if old_records[name] is None else _sha(old_records[name])) != expected:
             raise ValueError(f"Journal record preimage digest mismatch: {name}")
     if new_records != _target_records(project, plan, files, directories, old_records):
         raise ValueError("Journal replacement records do not match the approved release")
@@ -622,13 +702,21 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
         old_adapter = json.loads(old_records[RECEIPT].decode("utf-8"))
         if old_adapter["release_manifest_sha256"] != _sha(manifest_data):
             raise ValueError("Old adapter does not match its release manifest")
+        if v2:
+            baselines = {entry["path"]: entry["sha256"] for entry in old_adapter["files"]}
+            if set(baselines) != {entry["path"] for entry in agents}:
+                raise ValueError("Agent inventory does not match the ownership receipt")
+            for entry in agents:
+                if (entry["backup"] is not None) != (entry["old"] is not None and entry["old"]["sha256"] != baselines[entry["path"]]):
+                    raise ValueError("Agent backup requirement does not match baseline")
     temporary = [name + ".fabric-update.tmp" for name in [PROJECT_RECEIPT,
         ".agent-fabric/fabric-binding.json", f"{RUNTIME_DIRECTORY}/installation.json", LAUNCHER,
-        *([RECEIPT, *(link["path"] for link in _links(old_version))] if has_adapter else [])]]
+        *([RECEIPT, *(link["path"] for link in expected_old_links), *([entry["path"] for entry in agents] if v2 else [])] if has_adapter else [])]]
     if plan.get("temporary_paths") != temporary:
         raise ValueError("Unexpected journal temporary paths")
     expected_git_paths = [*_runtime_exclude_paths(files), UPDATE_JOURNAL, UPDATE_DIRECTORY, UPDATE_LOCK,
-                          UPDATE_COMMITTED, UPDATE_CLEAN, *temporary]
+                          UPDATE_COMMITTED, UPDATE_CLEAN, *temporary,
+                          *([_agent_update_stage_name(entry["path"]) for entry in agents] if v2 else [])]
     git = plan["git"]
     if git.get("paths") != expected_git_paths or git.get("status") not in {"not-a-git-worktree", "already-covered", "append"}:
         raise ValueError("Unexpected journal Git plan")
@@ -692,7 +780,7 @@ def _assert_journal(project: Path, expected: bytes) -> None:
         raise ValueError("Project update journal changed during the operation")
 
 
-def _capture_path(path: Path) -> dict[str, Any] | None:
+def _capture_path(path: Path, *, journaled_pair: Path | None = None) -> dict[str, Any] | None:
     if not os.path.lexists(path):
         return None
     _check_path(path.parent, owned=True)
@@ -702,7 +790,10 @@ def _capture_path(path: Path) -> dict[str, Any] | None:
     result = {"device": info.st_dev, "inode": info.st_ino, "mode": info.st_mode}
     if stat.S_ISLNK(info.st_mode) and not getattr(path, "is_junction", lambda: False)():
         result.update({"kind": "link", "target": os.readlink(path).replace("\\", "/")})
-    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+    elif stat.S_ISREG(info.st_mode) and (info.st_nlink == 1 or (
+            info.st_nlink == 2 and journaled_pair is not None and os.path.lexists(journaled_pair)
+            and stat.S_ISREG(journaled_pair.lstat().st_mode)
+            and os.path.samestat(info, journaled_pair.lstat()))):
         result.update({"kind": "file", "sha256": _sha(path.read_bytes())})
     elif stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400:
         result["kind"] = "directory"
@@ -725,6 +816,8 @@ def project_recovery_preview(target: str | Path, source_root: str | Path) -> dic
     plan = payload["plan"]
     paths = set(old_records) | set(plan["temporary_paths"]) | {UPDATE_DIRECTORY, UPDATE_COMMITTED, UPDATE_CLEAN}
     paths.update(link["path"] for link in plan["adapter"]["old_links"])
+    paths.update(item["backup"] for item in plan["adapter"].get("agent_files", []) if item["backup"])
+    paths.update(_agent_update_stage_name(item["path"]) for item in plan["adapter"].get("agent_files", []))
     old_root = f"{RUNTIME_DIRECTORY}/releases/{plan['from_release']}"
     new_root = f"{RUNTIME_DIRECTORY}/releases/{plan['to_release']}"
     paths.update((old_root, new_root))
@@ -733,7 +826,13 @@ def project_recovery_preview(target: str | Path, source_root: str | Path) -> dic
             if not stat.S_ISDIR(_check_path(root, owned=True).st_mode):
                 raise ValueError(f"Recovery tree root is invalid: {root}")
             paths.update(item.relative_to(project).as_posix() for item in root.rglob("*"))
-    observed = {name: _capture_path(project / name) for name in sorted(paths)}
+    pairs = {}
+    for entry in plan["adapter"].get("agent_files", []):
+        if entry["old"] is None:
+            name = entry["path"]
+            pairs[name] = name + ".fabric-update.tmp"
+            pairs[pairs[name]] = name
+    observed = {name: _capture_path(project / name, journaled_pair=(project / pairs[name]) if name in pairs else None) for name in sorted(paths)}
     for name in old_records:
         _record_state(project, name, old_records[name], new_records[name])
     for name, status in ((UPDATE_COMMITTED, "committed"), (UPDATE_CLEAN, "clean")):
@@ -821,8 +920,20 @@ def _cleanup_orphan_markers(project: Path, preview: dict[str, Any]) -> None:
         _sync_directory(path.parent)
 
 
-def _record_state(project: Path, name: str, old: bytes, new: bytes) -> str:
+def _record_state(project: Path, name: str, old: bytes | None, new: bytes | None) -> str:
     path = project / name
+    if not os.path.lexists(path):
+        if old is None:
+            return "old"
+        if new is None:
+            return "new"
+        raise ValueError(f"Owned record disappeared: {name}")
+    temporary = project / (name + ".fabric-update.tmp")
+    info = path.lstat()
+    if old is None and stat.S_ISREG(info.st_mode) and info.st_nlink == 2 and os.path.lexists(temporary):
+        sibling = temporary.lstat()
+        if stat.S_ISREG(sibling.st_mode) and os.path.samestat(info, sibling) and path.read_bytes() == new:
+            return "new"
     if not stat.S_ISREG(_check_path(path, owned=True).st_mode):
         raise ValueError(f"Owned record is not an ordinary file: {name}")
     data = path.read_bytes()
@@ -933,12 +1044,114 @@ def _stage_release(project: Path, plan: dict[str, Any], files: dict[str, bytes],
         _sync_directory(path.parent)
 
 
-def _switch_record(project: Path, name: str, old: bytes, new: bytes) -> None:
+def _agent_update_staged(project: Path, name: str, data: bytes) -> dict[str, Any]:
+    from .codex_files import observe_file, stage_file
+    from .project_install import _write_new
+    journal = project / UPDATE_JOURNAL
+    _check_path(journal, owned=True)
+    journal_bytes = journal.read_bytes()
+    temporary = project / (name + ".fabric-update.tmp")
+    marker = project / _agent_update_stage_name(name)
+    if not os.path.lexists(marker):
+        if os.path.lexists(temporary):
+            raise ValueError(f"Unproven agent update staging file: {temporary}")
+        stage_file(temporary, data)
+        info = observe_file(temporary)
+        _write_new(project, _agent_update_stage_name(name), _json_bytes({
+            "schema_version": 1, "journal_sha256": _sha(journal_bytes), "path": name, "staged": info,
+        }))
+    _check_path(marker, owned=True)
+    evidence = json.loads(marker.read_text(encoding="utf-8"))
+    if (set(evidence) != {"schema_version", "journal_sha256", "path", "staged"} or
+            evidence["schema_version"] != 1 or evidence["journal_sha256"] != _sha(journal_bytes) or
+            evidence["path"] != name or not isinstance(evidence["staged"], dict) or
+            evidence["staged"].get("sha256") != _sha(data)):
+        raise ValueError("Invalid agent update staging evidence")
+    return evidence["staged"]
+
+
+def _clear_agent_update_stage(project: Path, name: str, staged: dict[str, Any]) -> None:
+    marker = project / _agent_update_stage_name(name)
+    if os.path.lexists(marker):
+        _check_path(marker, owned=True)
+        evidence = json.loads(marker.read_text(encoding="utf-8"))
+        if evidence.get("staged") != staged:
+            raise ValueError("Agent update staging evidence changed")
+        marker.unlink()
+        _sync_directory(marker.parent)
+
+
+def _switch_record(project: Path, name: str, old: bytes | None, new: bytes | None) -> None:
     state = _record_state(project, name, old, new)
     temporary = project / (name + ".fabric-update.tmp")
+    agent = name.startswith(".codex/agents/") and os.path.lexists(project / UPDATE_JOURNAL)
+    marker = project / _agent_update_stage_name(name)
+    if agent and state == "new" and new is not None and os.path.lexists(marker):
+        staged = _agent_update_staged(project, name, new)
+        info = (project / name).lstat()
+        if (info.st_dev, info.st_ino) != (staged["device"], staged["inode"]) or _sha((project / name).read_bytes()) != staged["sha256"]:
+            raise ValueError("Published agent identity changed")
+        if os.path.lexists(temporary):
+            if not os.path.samestat(info, temporary.lstat()):
+                raise ValueError("Agent staging identity changed")
+            temporary.unlink()
+            _sync_directory(temporary.parent)
+        _clear_agent_update_stage(project, name, staged)
+        return
     if old == new or state == "new":
         if os.path.lexists(temporary):
+            if old is None and state == "new":
+                info = (project / name).lstat()
+                candidate = temporary.lstat()
+                if stat.S_ISREG(candidate.st_mode) and info.st_nlink == 2 and os.path.samestat(info, candidate) and temporary.read_bytes() == new:
+                    temporary.unlink()
+                    _sync_directory(temporary.parent)
+                    return
             raise ValueError(f"Unexpected update temporary after replacement: {temporary}")
+        return
+    if old is None:
+        if agent:
+            staged = _agent_update_staged(project, name, new)
+            from .codex_files import observe_file
+            if observe_file(temporary) != staged:
+                raise ValueError("Agent update staging identity changed")
+            os.link(temporary, project / name)
+            temporary.unlink()
+            _sync_directory(temporary.parent)
+            _clear_agent_update_stage(project, name, staged)
+            return
+        if not os.path.lexists(temporary):
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(temporary, flags, 0o600), "wb") as stream:
+                stream.write(new)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _sync_directory(temporary.parent)
+        if not stat.S_ISREG(_check_path(temporary, owned=True).st_mode) or temporary.read_bytes() != new:
+            raise ValueError(f"Agent update temporary changed: {temporary}")
+        os.link(temporary, project / name)
+        temporary.unlink()
+        _sync_directory(temporary.parent)
+        return
+    if new is None:
+        from .codex_files import observe_file
+        before = observe_file(project / name)
+        if before is None or before["sha256"] != _sha(old):
+            raise ValueError(f"Agent changed before rollback deletion: {name}")
+        (project / name).unlink()
+        _sync_directory((project / name).parent)
+        return
+    if agent:
+        from .codex_files import observe_file
+        before = observe_file(project / name)
+        if before is None or before["sha256"] != _sha(old):
+            raise ValueError("Agent changed before update")
+        staged = _agent_update_staged(project, name, new)
+        if observe_file(temporary) != staged or observe_file(project / name) != before:
+            raise ValueError("Agent or its staging file changed before replacement")
+        os.replace(temporary, project / name)
+        _sync_directory(temporary.parent)
+        _clear_agent_update_stage(project, name, staged)
         return
     if not os.path.lexists(temporary):
         _replace_owned(project / name, old, new, temporary)
@@ -1222,6 +1435,22 @@ def _run_forward(project: Path, source: Path, payload: dict[str, Any], journal: 
     _assert_journal(project, journal)
     _require_offline(project, True)
     _switch_record(project, LAUNCHER, old_records[LAUNCHER], new_records[LAUNCHER])
+    from .codex_files import observe_file, backup_file
+    for entry in payload["plan"]["adapter"].get("agent_files", []):
+        _assert_journal(project, journal)
+        path = project / entry["path"]
+        state = _record_state(project, entry["path"], old_records[entry["path"]], new_records[entry["path"]])
+        if state == "old" and observe_file(path) != entry["old"]:
+            raise ValueError(f"Agent identity changed since update preview: {path}")
+        backup = project / entry["backup"] if entry["backup"] else None
+        if backup is not None:
+            _assert_agent_git_visibility(project, [entry["backup"]])
+            observed_backup = observe_file(backup)
+            if observed_backup is None:
+                backup_file(path, entry["old"], backup)
+            elif observed_backup["sha256"] != entry["old"]["sha256"]:
+                raise ValueError(f"Agent backup changed: {backup}")
+        _switch_record(project, entry["path"], old_records[entry["path"]], new_records[entry["path"]])
     for old, new in zip(payload["plan"]["adapter"]["old_links"], payload["plan"]["adapter"]["new_links"]):
         _assert_journal(project, journal)
         _switch_link(project, old, new)
@@ -1434,6 +1663,25 @@ def rollback_project_only(target: str | Path, source_root: str | Path, *, expect
                 if not os.path.lexists(temp):
                     continue
                 destination = name.removesuffix(".fabric-update.tmp")
+                agent_entry = next((item for item in payload["plan"]["adapter"].get("agent_files", []) if item["path"] == destination), None)
+                if agent_entry is not None:
+                    staged = _agent_update_staged(project, destination, new[destination])
+                    info = temp.lstat()
+                    if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (staged["device"], staged["inode"]) or
+                            _sha(temp.read_bytes()) != staged["sha256"]):
+                        raise ValueError("Agent update staging identity changed")
+                    temp.unlink()
+                    _sync_directory(temp.parent)
+                    _clear_agent_update_stage(project, destination, staged)
+                    continue
+                missing_agent = next((item for item in payload["plan"]["adapter"].get("agent_files", []) if item["path"] == destination and item["old"] is None), None)
+                if missing_agent is not None and os.path.lexists(project / destination):
+                    info, sibling = temp.lstat(), (project / destination).lstat()
+                    if (stat.S_ISREG(info.st_mode) and info.st_nlink == 2 and os.path.samestat(info, sibling)
+                            and temp.read_bytes() == new[destination]):
+                        temp.unlink()
+                        _sync_directory(temp.parent)
+                        continue
                 link = next((item for item in payload["plan"]["adapter"]["new_links"] if item["path"] == destination), None)
                 if link:
                     info = temp.lstat()
@@ -1446,7 +1694,15 @@ def rollback_project_only(target: str | Path, source_root: str | Path, *, expect
                     raise ValueError(f"Update temporary file changed or is incomplete: {name}")
                 temp.unlink()
                 _sync_directory(temp.parent)
-            for name in reversed([LAUNCHER, ".agent-fabric/fabric-binding.json", f"{RUNTIME_DIRECTORY}/installation.json",
+            for entry in payload["plan"]["adapter"].get("agent_files", []):
+                name = entry["path"]
+                if os.path.lexists(project / _agent_update_stage_name(name)):
+                    staged = _agent_update_staged(project, name, new[name])
+                    info = (project / name).lstat()
+                    if (info.st_dev, info.st_ino) != (staged["device"], staged["inode"]) or _sha((project / name).read_bytes()) != staged["sha256"]:
+                        raise ValueError("Published agent identity changed before rollback")
+                    _clear_agent_update_stage(project, name, staged)
+            for name in reversed([LAUNCHER, *[entry["path"] for entry in payload["plan"]["adapter"].get("agent_files", [])], ".agent-fabric/fabric-binding.json", f"{RUNTIME_DIRECTORY}/installation.json",
                                   *([RECEIPT] if RECEIPT in old else []), PROJECT_RECEIPT]):
                 _assert_journal(project, journal)
                 _switch_record(project, name, new[name], old[name])
@@ -1484,3 +1740,522 @@ def rollback_project_only(target: str | Path, source_root: str | Path, *, expect
             clean.unlink()
             _sync_directory(clean.parent)
     return {"status": "rolled-back", "release": payload["plan"]["from_release"]}
+
+
+# A v1 adapter's directory link belongs to an immutable old release.  Its
+# migration is a distinct, offline operation so the source runner can first
+# upgrade an old pinned launcher without asking that launcher to run new code.
+CODEX_MIGRATION = ".agent-fabric/codex-migration.json"
+CODEX_OLD_LINK = ".codex/agents.fabric-legacy"
+CODEX_MIGRATION_STAGE = ".agent-fabric/codex-migration-stage-"
+
+
+def _migration_stage_name(name: str) -> str:
+    return CODEX_MIGRATION_STAGE + PurePosixPath(name).stem + ".json"
+
+
+def _migration_stage(project: Path, name: str, data: bytes, journal: bytes) -> dict[str, Any]:
+    """Record a staged file identity before publishing it; refuse unproven files."""
+    from .codex_files import observe_file, stage_file
+    from .project_install import _write_new
+    path = project / name
+    temporary = path.with_name(path.name + ".fabric-new")
+    marker = project / _migration_stage_name(name)
+    if not os.path.lexists(marker):
+        if os.path.lexists(temporary):
+            raise ValueError(f"Unproven migration staging file: {temporary}")
+        stage_file(temporary, data)
+        info = observe_file(temporary)
+        _write_new(project, _migration_stage_name(name), _json_bytes({
+            "schema_version": 1, "journal_sha256": _sha(journal), "path": name, "staged": info,
+        }))
+    _check_path(marker, owned=True)
+    evidence = json.loads(marker.read_text(encoding="utf-8"))
+    if (set(evidence) != {"schema_version", "journal_sha256", "path", "staged"} or
+            evidence["schema_version"] != 1 or evidence["journal_sha256"] != _sha(journal) or
+            evidence["path"] != name or not isinstance(evidence["staged"], dict) or
+            evidence["staged"].get("sha256") != _sha(data)):
+        raise ValueError(f"Invalid migration staging evidence: {marker}")
+    return evidence["staged"]
+
+
+def _reject_ambiguous_ignore_wildcards(data: bytes) -> None:
+    """Future user basenames are unconstrained; wildcard ignores are ambiguous."""
+    for line in data.splitlines():
+        rule = line.strip()
+        if (rule and not rule.startswith((b"#", b"!")) and
+                any(character in rule for character in (b"*", b"?", b"["))):
+            raise ValueError("Ambiguous wildcard Git ignore; owner reconciliation required")
+
+
+def _legacy_exclude_replacement(data: bytes) -> bytes:
+    """Never infer legacy exclusion ownership from a marker or matching text.
+
+    V1 receipts did not record Git-rule ownership. An owner must reconcile an
+    existing broad rule explicitly before a mixed directory can be migrated.
+    """
+    if any(line.rstrip(b"\r\n") == b"/.codex/agents" for line in data.splitlines(keepends=True)):
+        raise ValueError("Legacy broad Git exclusion has no proven ownership; owner reconciliation required before migration")
+    _reject_ambiguous_ignore_wildcards(data)
+    return data
+
+
+def _legacy_nested_git_ignores(project: Path, environment: Any, release: Path) -> bool:
+    """Probe nested ignores in a disposable directory, never through the link.
+
+    The temporary directory is not a Git worktree registration and does not
+    create a branch or modify target Git state. The original Git metadata and
+    applicable per-directory ignore files are used for the actual Git check.
+    """
+    import tempfile
+    from .project_git import _git, _git_path
+    git_dir = _git_path(project, environment, "--git-dir")
+    configured = _git(project, environment, "config", "--path", "--get", "core.excludesfile", allowed=(0, 1)).strip()
+    if configured:
+        global_excludes = Path(os.fsdecode(configured)).expanduser()
+        if not global_excludes.is_absolute():
+            global_excludes = project / global_excludes
+    else:
+        config_root = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        global_excludes = config_root / "git/ignore"
+    if os.path.lexists(global_excludes):
+        info = _check_path(global_excludes, owned=True)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Global Git excludes are not an ordinary file")
+        _reject_ambiguous_ignore_wildcards(global_excludes.read_bytes())
+    # Backup names are generated as `.user-backup.<number>`; probe real
+    # candidate names rather than a synthetic suffix that misses numeric globs.
+    # Arbitrary future user names cannot be exhaustively proven visible here.
+    probes = [".codex/agents/fabric-user-visibility-probe.toml",
+              *[f".codex/agents/{persona}.toml.user-backup.{number}"
+                for persona in sorted(PERSONAS.values()) for number in (1, 2, 10, 100)]]
+    with tempfile.TemporaryDirectory(prefix="fabric-ignore-probe-") as directory:
+        shadow = Path(directory)
+        (shadow / ".codex/agents").mkdir(parents=True)
+        for source, destination in ((project / ".gitignore", shadow / ".gitignore"),
+                                    (project / ".codex/.gitignore", shadow / ".codex/.gitignore"),
+                                    (release / ".gitignore", shadow / ".codex/agents/.gitignore")):
+            if os.path.lexists(source):
+                info = _check_path(source, owned=True)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"Git ignore source is not an ordinary file: {source}")
+                data = source.read_bytes()
+                _reject_ambiguous_ignore_wildcards(data)
+                destination.write_bytes(data)
+        payload = b"".join(os.fsencode(name) + b"\0" for name in probes)
+        output = _git(project, environment, "--git-dir", str(git_dir), "--work-tree", str(shadow),
+                      "check-ignore", "--stdin", "-z", "-v", "--no-index", "--non-matching",
+                      data=payload, allowed=(0, 1))
+        fields = output.split(b"\0")
+        if len(fields) != 4 * len(probes) + 1 or fields[-1]:
+            raise ValueError("Git returned incomplete nested ignore observations")
+        for offset, probe in zip(range(0, len(probes) * 4, 4), probes):
+            _, _, pattern, path = map(os.fsdecode, fields[offset:offset + 4])
+            if path != probe:
+                raise ValueError("Git returned an unexpected nested ignore path")
+            if pattern and not pattern.startswith("!"):
+                return True
+    return False
+
+
+def project_codex_migration_preview(target: str | Path) -> dict[str, Any]:
+    """Preview a verified legacy adapter conversion; do not follow foreign links."""
+    from .codex_project import _runtime, _observe_link, validate_codex_project_installation
+    project, runtime, manifest_hash = _runtime(target)
+    if any(os.path.lexists(project / name) for name in (PENDING, CODEX_EVENTS, UPDATE_JOURNAL, UPDATE_DIRECTORY, UPDATE_COMMITTED, UPDATE_CLEAN)):
+        raise ValueError("Another project operation requires recovery before Codex migration")
+    if os.path.lexists(project / CODEX_MIGRATION):
+        raise ValueError("A Codex migration is pending; use recovery")
+    if os.path.lexists(project / CODEX_OLD_LINK):
+        raise ValueError("Legacy link staging path is occupied")
+    for persona in PERSONAS.values():
+        if os.path.lexists(project / _migration_stage_name(f".codex/agents/{persona}.toml")):
+            raise ValueError("Legacy migration staging evidence is already occupied")
+    _check_path(project / RECEIPT, owned=True)
+    raw = (project / RECEIPT).read_bytes()
+    record = json.loads(raw.decode("utf-8"))
+    validate_codex_project_installation(record)
+    if record["schema_version"] != 1 or record["project_root"] != str(project) or record["fabric_release"] != runtime["fabric_release"] or record["release_manifest_sha256"] != manifest_hash:
+        raise ValueError("Only an intact, bound v1 adapter can be migrated")
+    for link in record["links"]:
+        _observe_link(project, link)
+    agents = project / ".codex/agents"
+    if {p.name for p in agents.iterdir()} != {f"{name}.toml" for name in PERSONAS.values()}:
+        raise ValueError("Legacy agent directory has unexpected content")
+    # Only the old adapter's identifiable Fabric block may be rewritten.
+    environment = detect_environment()
+    git = project_git_plan(project, environment, [RECEIPT])
+    git_change = None
+    if git["status"] != "not-a-git-worktree":
+        from .project_git import _exclude_bytes, _ignore_matches
+        # Git rejects probes below the legacy directory symlink; observe the
+        # link path itself without following it.
+        matches = _ignore_matches(project, environment, [".codex/agents"])
+        if any(pattern and not pattern.startswith("!") for _, pattern in matches.values()):
+            raise ValueError("Git rules hide other agents or backups; owner reconciliation required before migration")
+        release = project / RUNTIME_DIRECTORY / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY
+        if _legacy_nested_git_ignores(project, environment, release):
+            raise ValueError("Git rules hide other agents or backups; owner reconciliation required before migration")
+        data = _exclude_bytes(Path(git["exclude"])) or b""
+        replacement_git = _legacy_exclude_replacement(data)
+        if replacement_git != data:
+            from .project_git import _git, _git_path
+            git_dir = _git_path(project, environment, "--git-dir")
+            common = _git_path(project, environment, "--git-common-dir")
+            worktrees = _git(project, environment, "worktree", "list", "--porcelain", "-z")
+            if git_dir != common or sum(field.startswith(b"worktree ") for field in worktrees.split(b"\0")) != 1:
+                raise ValueError("Cannot migrate Git exclusions shared by linked worktrees")
+            git_change = {"path": git["exclude"], "old": base64.b64encode(data).decode("ascii"),
+                          "new": base64.b64encode(replacement_git).decode("ascii")}
+    files = []
+    release = project / RUNTIME_DIRECTORY / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY
+    for persona in sorted(PERSONAS.values()):
+        path = release / f"{persona}.toml"
+        _check_path(path, owned=True)
+        files.append({"path": f".codex/agents/{persona}.toml", "sha256": _sha(path.read_bytes())})
+    directories = sorted(set(record["directories"]) | {".codex/agents"})
+    replacement = dict(record, schema_version=2, directories=directories, links=record["links"][1:], files=files)
+    validate_codex_project_installation(replacement)
+    plan = {"schema_version": 1, "mode": "codex-v1-migration", "project_root": str(project),
+            "fabric_release": runtime["fabric_release"], "manifest_sha256": manifest_hash,
+            "old_receipt_sha256": _sha(raw), "old_receipt": base64.b64encode(raw).decode("ascii"),
+            "new_receipt": replacement, "old_link": record["links"][0],
+            "git": git, "git_change": git_change, "offline_required": True}
+    plan["preview_sha256"] = _digest(plan)
+    return plan
+
+
+def migrate_project_codex(target: str | Path, *, expected_preview_sha256: str, offline_confirmed: bool) -> dict[str, Any]:
+    plan = project_codex_migration_preview(target)
+    if plan["preview_sha256"] != expected_preview_sha256:
+        raise ValueError("Codex migration preview changed")
+    project = Path(plan["project_root"])
+    _require_offline(project, offline_confirmed)
+    with _exclusive_update_lock(project):
+        if project_codex_migration_preview(project)["preview_sha256"] != expected_preview_sha256:
+            raise ValueError("Codex migration preview changed")
+        from .project_install import _write_new
+        _write_new(project, CODEX_MIGRATION, _json_bytes(plan))
+        return project_codex_migration_recover(project, offline_confirmed=offline_confirmed, _lock_held=True)
+
+
+def project_codex_migration_recovery_preview(target: str | Path) -> dict[str, Any]:
+    """Capture migration recovery evidence without changing any project file."""
+    project = checked_directory(target, owned=True)
+    journal = project / CODEX_MIGRATION
+    _check_path(journal, owned=True)
+    raw = journal.read_bytes()
+    plan = json.loads(raw.decode("utf-8"))
+    if plan.get("mode") != "codex-v1-migration" or plan.get("project_root") != str(project) or plan.get("preview_sha256") != _digest({k: v for k, v in plan.items() if k != "preview_sha256"}):
+        raise ValueError("Invalid Codex migration journal")
+    paths = [RECEIPT, RECEIPT + ".fabric-migration.tmp", ".codex/agents", CODEX_OLD_LINK]
+    paths.extend(_migration_stage_name(f".codex/agents/{name}.toml") for name in PERSONAS.values())
+    agents = project / ".codex/agents"
+    if os.path.lexists(agents) and stat.S_ISDIR(agents.lstat().st_mode) and not getattr(agents, "is_junction", lambda: False)():
+        paths.extend(path.relative_to(project).as_posix() for path in agents.iterdir())
+    pairs = {}
+    for persona in PERSONAS.values():
+        name = f".codex/agents/{persona}.toml"
+        pairs[name] = name + ".fabric-new"
+        pairs[pairs[name]] = name
+    observed = {name: _capture_path(project / name, journaled_pair=(project / pairs[name]) if name in pairs else None) for name in sorted(paths)}
+    rollback_backups = []
+    if os.path.lexists(agents) and stat.S_ISDIR(agents.lstat().st_mode) and not getattr(agents, "is_junction", lambda: False)():
+        from .codex_files import backup_name
+        baseline = {item["path"]: item["sha256"] for item in plan.get("new_receipt", {}).get("files", [])}
+        if set(baseline) != {f".codex/agents/{name}.toml" for name in PERSONAS.values()}:
+            raise ValueError("Invalid migration agent inventory")
+        for name, digest in sorted(baseline.items()):
+            state = observed.get(name)
+            if state and state.get("kind") == "file" and state.get("sha256") != digest:
+                backup = backup_name(project / ".codex" / PurePosixPath(name).name)
+                rollback_backups.append({"path": name, "backup": backup.relative_to(project).as_posix()})
+    git_hash = None
+    if plan.get("git_change"):
+        from .project_git import _exclude_bytes, _git_path
+        actual = _git_path(project, detect_environment(), "--git-path info/exclude")
+        if plan["git_change"]["path"] != str(actual):
+            raise ValueError("Codex migration Git path changed")
+        data = _exclude_bytes(actual)
+        git_hash = _sha(data) if data is not None else None
+    preview = {"schema_version": 1, "mode": "codex-v1-migration-recovery", "project_root": str(project),
+               "journal_sha256": _sha(raw), "observed": observed, "git_sha256": git_hash,
+               "rollback_backups": rollback_backups, "offline_required": True}
+    preview["preview_sha256"] = _digest(preview)
+    return preview
+
+
+def project_codex_migration_recover(target: str | Path, *, offline_confirmed: bool,
+                                    expected_preview_sha256: str | None = None, _lock_held: bool = False) -> dict[str, Any]:
+    """Resume only journaled conversion states, refusing any intervening edits."""
+    from .codex_project import _runtime, _observe_link, validate_codex_project_installation
+    from .codex_files import observe_file, publish_file
+    project = checked_directory(target, owned=True)
+    _require_offline(project, offline_confirmed)
+    if not _lock_held:
+        if project_codex_migration_recovery_preview(project)["preview_sha256"] != expected_preview_sha256:
+            raise ValueError("Codex migration recovery preview changed")
+        with _exclusive_update_lock(project):
+            if project_codex_migration_recovery_preview(project)["preview_sha256"] != expected_preview_sha256:
+                raise ValueError("Codex migration recovery preview changed")
+            return project_codex_migration_recover(project, offline_confirmed=offline_confirmed, _lock_held=True)
+    journal = project / CODEX_MIGRATION
+    _check_path(journal, owned=True)
+    journal_bytes = journal.read_bytes()
+    plan = json.loads(journal_bytes.decode("utf-8"))
+    if plan.get("mode") != "codex-v1-migration" or plan.get("project_root") != str(project) or plan.get("preview_sha256") != _digest({k: v for k, v in plan.items() if k != "preview_sha256"}):
+        raise ValueError("Invalid Codex migration journal")
+    _, runtime, manifest_hash = _runtime(project)
+    if plan["fabric_release"] != runtime["fabric_release"] or plan["manifest_sha256"] != manifest_hash:
+        raise ValueError("Pinned release changed during migration")
+    old = base64.b64decode(plan["old_receipt"], validate=True)
+    if _sha(old) != plan["old_receipt_sha256"]:
+        raise ValueError("Legacy receipt preimage changed")
+    original = json.loads(old.decode("utf-8"))
+    validate_codex_project_installation(original)
+    replacement = plan["new_receipt"]
+    validate_codex_project_installation(replacement)
+    if original["schema_version"] != 1 or replacement["schema_version"] != 2 or original["project_root"] != str(project) or original["fabric_release"] != runtime["fabric_release"] or plan["old_link"] != original["links"][0] or replacement["links"] != original["links"][1:]:
+        raise ValueError("Codex migration journal ownership mismatch")
+    old_link = dict(plan["old_link"], path=CODEX_OLD_LINK)
+    agents = project / ".codex/agents"
+    saved = project / CODEX_OLD_LINK
+    receipt = project / RECEIPT
+    current = receipt.read_bytes()
+    new = _json_bytes(replacement)
+    if current not in (old, new):
+        raise ValueError("Codex receipt changed during migration")
+    release = project / RUNTIME_DIRECTORY / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY
+    expected = {f".codex/agents/{name}.toml": _sha((release / f"{name}.toml").read_bytes()) for name in PERSONAS.values()}
+    if {item["path"]: item["sha256"] for item in replacement["files"]} != expected:
+        raise ValueError("Codex migration files differ from release")
+    expected_record = dict(original, schema_version=2,
+                           directories=sorted(set(original["directories"]) | {".codex/agents"}),
+                           links=original["links"][1:], files=replacement["files"])
+    if replacement != expected_record:
+        raise ValueError("Codex migration receipt claims unexpected ownership")
+    change = plan.get("git_change")
+    if change is not None:
+        from .project_git import _exclude_bytes, _git_path, _replace_excludes
+        actual = _git_path(project, detect_environment(), "--git-path info/exclude")
+        common = _git_path(project, detect_environment(), "--git-common-dir")
+        if set(change) != {"path", "old", "new"} or actual != common / "info" / "exclude" or change["path"] != str(actual):
+            raise ValueError("Codex migration Git path changed")
+        previous = base64.b64decode(change["old"], validate=True)
+        updated = base64.b64decode(change["new"], validate=True)
+        if _legacy_exclude_replacement(previous) != updated or previous == updated:
+            raise ValueError("Codex migration Git replacement is invalid")
+        observed_git = _exclude_bytes(actual)
+        if observed_git == previous:
+            def verify_journal() -> None:
+                _check_path(journal, owned=True)
+                if journal.read_bytes() != journal_bytes:
+                    raise ValueError("Codex migration journal changed")
+            _replace_excludes(actual, previous, updated, verify_journal)
+        elif observed_git != updated:
+            raise ValueError("Git exclusions changed during Codex migration")
+    if not os.path.lexists(saved):
+        if current == new and os.path.isdir(agents) and not agents.is_symlink():
+            pass  # link cleanup completed before interruption
+        else:
+            _observe_link(project, plan["old_link"])
+            os.rename(agents, saved)
+            _sync_directory(agents.parent)
+    if os.path.lexists(saved):
+        _observe_link(project, old_link)
+    if not os.path.lexists(agents):
+        agents.mkdir(mode=0o700)
+        _sync_directory(agents.parent)
+    if not stat.S_ISDIR(_check_path(agents, owned=True).st_mode):
+        raise ValueError("Agent migration directory is not ordinary")
+    permitted = {Path(name).name for name in expected} | {Path(name).name + ".fabric-new" for name in expected}
+    if any(p.name not in permitted for p in agents.iterdir()):
+        raise ValueError("Unexpected file in migration directory")
+    for name, digest in expected.items():
+        path = project / name
+        data = (release / path.name).read_bytes()
+        temp = path.with_name(path.name + ".fabric-new")
+        if os.path.lexists(path) and os.path.lexists(temp):
+            staged = _migration_stage(project, name, data, journal_bytes)
+            current_info, temp_info = path.lstat(), temp.lstat()
+            if (not stat.S_ISREG(current_info.st_mode) or not stat.S_ISREG(temp_info.st_mode) or
+                    current_info.st_nlink != 2 or not os.path.samestat(current_info, temp_info) or
+                    (temp_info.st_dev, temp_info.st_ino) != (staged["device"], staged["inode"]) or
+                    _sha(path.read_bytes()) != digest):
+                raise ValueError(f"Migration publication evidence changed: {name}")
+            temp.unlink()
+            _sync_directory(temp.parent)
+        observed = observe_file(path)
+        if observed is None:
+            staged = _migration_stage(project, name, data, journal_bytes)
+            publish_file(path, None, data, staged=staged)
+        elif observed["sha256"] != digest:
+            raise ValueError(f"Agent changed during migration: {name}")
+    if current == old:
+        _replace_owned(receipt, old, new, receipt.with_name(receipt.name + ".fabric-migration.tmp"))
+    for link in replacement["links"]:
+        _observe_link(project, link)
+    if os.path.lexists(saved):
+        _observe_link(project, old_link)
+        if os.name == "nt":
+            os.rmdir(saved)
+        else:
+            saved.unlink()
+        _sync_directory(saved.parent)
+    if journal.read_bytes() != journal_bytes:
+        raise ValueError("Codex migration journal changed")
+    for name in expected:
+        marker = project / _migration_stage_name(name)
+        if os.path.lexists(marker):
+            _migration_stage(project, name, (release / Path(name).name).read_bytes(), journal_bytes)
+            marker.unlink()
+            _sync_directory(marker.parent)
+    journal.unlink()
+    _sync_directory(journal.parent)
+    return {"status": "migrated", "desktop_discovery": "unverified"}
+
+
+def rollback_project_codex_migration(target: str | Path, *, expected_preview_sha256: str,
+                                     offline_confirmed: bool) -> dict[str, Any]:
+    """Reverse an interrupted migration when all generated files remain intact."""
+    from .codex_project import _runtime, _observe_link, validate_codex_project_installation
+    from .codex_files import observe_file
+    project = checked_directory(target, owned=True)
+    recovery = project_codex_migration_recovery_preview(project)
+    if recovery["preview_sha256"] != expected_preview_sha256:
+        raise ValueError("Codex migration recovery preview changed")
+    _require_offline(project, offline_confirmed)
+    created_backups = []
+    with _exclusive_update_lock(project):
+        if project_codex_migration_recovery_preview(project)["preview_sha256"] != expected_preview_sha256:
+            raise ValueError("Codex migration recovery preview changed")
+        journal = project / CODEX_MIGRATION
+        raw = journal.read_bytes()
+        plan = json.loads(raw.decode("utf-8"))
+        _, runtime, manifest_hash = _runtime(project)
+        if plan["fabric_release"] != runtime["fabric_release"] or plan["manifest_sha256"] != manifest_hash:
+            raise ValueError("Pinned release changed during migration")
+        old = base64.b64decode(plan["old_receipt"], validate=True)
+        if _sha(old) != plan["old_receipt_sha256"]:
+            raise ValueError("Legacy receipt preimage changed")
+        original = json.loads(old.decode("utf-8"))
+        validate_codex_project_installation(original)
+        replacement = plan["new_receipt"]
+        validate_codex_project_installation(replacement)
+        release = project / RUNTIME_DIRECTORY / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY
+        expected = {f".codex/agents/{name}.toml": _sha((release / f"{name}.toml").read_bytes()) for name in PERSONAS.values()}
+        candidate = dict(original, schema_version=2, directories=sorted(set(original["directories"]) | {".codex/agents"}),
+                         links=original["links"][1:], files=replacement["files"])
+        if (original["schema_version"] != 1 or original["project_root"] != str(project) or
+                original["fabric_release"] != runtime["fabric_release"] or plan["old_link"] != original["links"][0] or
+                replacement != candidate or {x["path"]: x["sha256"] for x in replacement["files"]} != expected):
+            raise ValueError("Invalid Codex migration ownership")
+        receipt = project / RECEIPT
+        current = receipt.read_bytes()
+        new = _json_bytes(replacement)
+        if current not in (old, new):
+            raise ValueError("Codex receipt changed during migration")
+        agents = project / ".codex/agents"
+        saved = project / CODEX_OLD_LINK
+        saved_link = dict(original["links"][0], path=CODEX_OLD_LINK)
+        if os.path.lexists(saved):
+            _observe_link(project, saved_link)
+        else:
+            _observe_link(project, original["links"][0])
+        if os.path.lexists(saved) and os.path.lexists(agents):
+            if not stat.S_ISDIR(_check_path(agents, owned=True).st_mode):
+                raise ValueError("Migration directory is not ordinary")
+            for name in expected:
+                path = project / name
+                temporary = path.with_name(path.name + ".fabric-new")
+                if not os.path.lexists(temporary):
+                    continue
+                staged = _migration_stage(project, name, (release / path.name).read_bytes(), raw)
+                info = temporary.lstat()
+                if (not stat.S_ISREG(info.st_mode) or
+                        (info.st_dev, info.st_ino) != (staged["device"], staged["inode"]) or
+                        _sha(temporary.read_bytes()) != staged["sha256"]):
+                    raise ValueError("Unproven migration staging file")
+                if os.path.lexists(path) and not os.path.samestat(info, path.lstat()):
+                    raise ValueError("Migration staged file no longer matches destination")
+                temporary.unlink()
+                _sync_directory(temporary.parent)
+            observed = {}
+            for path in agents.iterdir():
+                name = path.relative_to(project).as_posix()
+                if name not in expected:
+                    raise ValueError("Unexpected migration file; manual inspection required")
+                observation = observe_file(path)
+                if observation is None:
+                    raise ValueError("Migration file disappeared during rollback planning")
+                observed[name] = observation
+            for name, observation in observed.items():
+                if journal.read_bytes() != raw or observe_file(project / name) != observation:
+                    raise ValueError("Migration evidence changed before deletion")
+                if observation["sha256"] != expected[name]:
+                    backup_name = next((item["backup"] for item in recovery["rollback_backups"] if item["path"] == name), None)
+                    if backup_name is None:
+                        raise ValueError("Modified migration agent lacks a reviewed backup path")
+                    source = project / name
+                    backup = project / backup_name
+                    _assert_agent_git_visibility(project, [backup_name])
+                    with os.fdopen(os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
+                        opened = os.fstat(stream.fileno())
+                        if (opened.st_dev, opened.st_ino) != (observation["device"], observation["inode"]):
+                            raise ValueError("Migration agent identity changed while backing up")
+                        data = stream.read()
+                    if _sha(data) != observation["sha256"] or observe_file(source) != observation:
+                        raise ValueError("Migration agent changed while backing up")
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                    with os.fdopen(os.open(backup, flags, 0o600), "wb") as stream:
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    _sync_directory(backup.parent)
+                    if observe_file(backup)["sha256"] != observation["sha256"] or observe_file(source) != observation:
+                        raise ValueError("Migration agent backup verification failed")
+                    created_backups.append(backup_name)
+                (project / name).unlink()
+                _sync_directory((project / name).parent)
+            agents.rmdir()
+            _sync_directory(agents.parent)
+        if os.path.lexists(saved):
+            _observe_link(project, saved_link)
+            if os.path.lexists(agents):
+                raise ValueError("Legacy link destination became occupied")
+            os.rename(saved, agents)
+            _sync_directory(agents.parent)
+        if current == new:
+            _replace_owned(receipt, new, old, receipt.with_name(receipt.name + ".fabric-migration.tmp"))
+        change = plan.get("git_change")
+        if change:
+            from .project_git import _exclude_bytes, _git_path, _replace_excludes
+            actual = _git_path(project, detect_environment(), "--git-path info/exclude")
+            common = _git_path(project, detect_environment(), "--git-common-dir")
+            if actual != common / "info" / "exclude" or change.get("path") != str(actual):
+                raise ValueError("Codex migration Git path changed")
+            before = base64.b64decode(change["old"], validate=True)
+            after = base64.b64decode(change["new"], validate=True)
+            if _legacy_exclude_replacement(before) != after:
+                raise ValueError("Codex migration Git replacement is invalid")
+            observed_git = _exclude_bytes(actual)
+            if observed_git == after:
+                _replace_excludes(actual, after, before, lambda: _assert_migration_journal(journal, raw))
+            elif observed_git != before:
+                raise ValueError("Git exclusions changed during Codex migration")
+        _assert_migration_journal(journal, raw)
+        for name in expected:
+            marker = project / _migration_stage_name(name)
+            if os.path.lexists(marker):
+                _migration_stage(project, name, (release / Path(name).name).read_bytes(), raw)
+                marker.unlink()
+                _sync_directory(marker.parent)
+        journal.unlink()
+        _sync_directory(journal.parent)
+    return {"status": "rolled-back", "release": runtime["fabric_release"], "backups": created_backups}
+
+
+def _assert_migration_journal(path: Path, expected: bytes) -> None:
+    _check_path(path, owned=True)
+    if path.read_bytes() != expected:
+        raise ValueError("Codex migration journal changed")

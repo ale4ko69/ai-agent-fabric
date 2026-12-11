@@ -111,8 +111,14 @@ def _links(version: str) -> list[dict[str, str]]:
     ]
 
 
-def adapter_git_paths(version: str) -> list[str]:
-    return [RECEIPT, PENDING, *(link["path"] for link in _links(version))]
+def adapter_git_paths(version: str, *, schema_version: int = 1) -> list[str]:
+    if schema_version == 1:
+        return [RECEIPT, PENDING, *(link["path"] for link in _links(version))]
+    if schema_version == 2:
+        return [RECEIPT, PENDING, ".agent-fabric/codex-project-events.jsonl",
+                *(link["path"] for link in _links(version)[1:]),
+                *(f".codex/agents/{name}.toml" for name in sorted(PERSONAS.values()))]
+    raise ValueError("Unsupported Codex adapter ownership version")
 
 
 def _runtime(target: str | Path) -> tuple[Path, dict[str, Any], str]:
@@ -209,8 +215,9 @@ def _plan(target: str | Path) -> dict[str, Any]:
 
 
 def codex_project_preview(target: str | Path) -> dict[str, Any]:
-    """Отдельный preview показывает только client adapter writes, а не установку runtime."""
-    return _plan(target)
+    """Preview coexistence without touching user files or the runtime."""
+    from .codex_coexist import install_preview
+    return install_preview(target)
 
 
 def validate_codex_project_installation(record: dict[str, Any]) -> None:
@@ -220,9 +227,14 @@ def validate_codex_project_installation(record: dict[str, Any]) -> None:
         "release_manifest_sha256", "format_revision", "preview_sha256",
         "directories", "links", "desktop_discovery", "claim_restore",
     }
-    if not isinstance(record, dict) or set(record) != fields:
+    if not isinstance(record, dict):
+        raise ValueError("Codex project ownership must be an object")
+    version_number = record.get("schema_version")
+    if version_number == 2:
+        fields = fields | {"files"}
+    if set(record) != fields:
         raise ValueError("Codex project ownership must use the declared object shape")
-    if type(record["schema_version"]) is not int or record["schema_version"] != 1 or record["mode"] != "codex-project" or record["client"] != "codex":
+    if type(version_number) is not int or version_number not in (1, 2) or record["mode"] != "codex-project" or record["client"] != "codex":
         raise ValueError("Invalid Codex project ownership identity")
     if record["desktop_discovery"] != "unverified" or record["claim_restore"] != "unverified" or record["format_revision"] != CODEX_REVISION:
         raise ValueError("Adapter files cannot attest Desktop discovery or claim/restore")
@@ -237,16 +249,34 @@ def validate_codex_project_installation(record: dict[str, Any]) -> None:
         raise ValueError("Codex project root must be absolute")
     directories = record["directories"]
     allowed = {".codex", ".agents", ".agents/skills"}
+    if version_number == 2:
+        allowed.add(".codex/agents")
     if not isinstance(directories, list) or any(not isinstance(item, str) for item in directories):
         raise ValueError("Invalid Codex project directory inventory")
-    if len(set(directories)) != len(directories) or ".codex" not in directories or not set(directories).issubset(allowed):
+    if len(set(directories)) != len(directories) or (version_number == 1 and ".codex" not in directories) or not set(directories).issubset(allowed):
         raise ValueError("Codex project directory inventory escapes its scope")
-    if record["links"] != _links(version):
+    expected_links = _links(version) if version_number == 1 else _links(version)[1:]
+    if record["links"] != expected_links:
         raise ValueError("Codex project link inventory must match the pinned persona and entry links")
+    if version_number == 2:
+        files = record["files"]
+        expected_paths = {f".codex/agents/{name}.toml" for name in PERSONAS.values()}
+        if not isinstance(files, list) or any(not isinstance(item, dict) or set(item) != {"path", "sha256"} for item in files):
+            raise ValueError("Invalid Codex agent file inventory")
+        if len(files) != len(expected_paths) or {item["path"] for item in files} != expected_paths:
+            raise ValueError("Codex agent inventory must match the canonical personas")
+        if any(not isinstance(item["sha256"], str) or not DIGEST_PATTERN.fullmatch(item["sha256"]) for item in files):
+            raise ValueError("Invalid Codex agent baseline digest")
 
 
 def install_codex_project(target: str | Path, *, expected_preview_sha256: str) -> dict[str, Any]:
-    """Заново проверить preview, затем создать native links; сбой сохраняет pending ownership."""
+    """Install the reviewed coexistence plan."""
+    from .codex_coexist import install
+    return install(target, expected_preview_sha256=expected_preview_sha256)
+
+
+def _legacy_install_codex_project(target: str | Path, *, expected_preview_sha256: str) -> dict[str, Any]:
+    """Legacy v1 implementation retained for compatibility fixtures."""
     plan = _plan(target)
     if not isinstance(expected_preview_sha256, str) or not DIGEST_PATTERN.fullmatch(expected_preview_sha256) or expected_preview_sha256 != plan["preview_sha256"]:
         raise ValueError("Codex project preview digest is stale or invalid; review a fresh preview")
@@ -300,8 +330,14 @@ def codex_project_status(target: str | Path) -> dict[str, Any]:
     }
     try:
         project, runtime, manifest_hash = _runtime(target)
+        if os.path.lexists(project / ".agent-fabric/codex-migration.json"):
+            report.update({"file_installation": "incomplete", "pending_migration": ".agent-fabric/codex-migration.json"})
+            return report
         if os.path.lexists(project / PENDING):
             report.update({"file_installation": "incomplete", "pending_ownership": PENDING})
+            return report
+        if os.path.lexists(project / ".agent-fabric/codex-project-events.jsonl"):
+            report.update({"file_installation": "incomplete", "pending_events": ".agent-fabric/codex-project-events.jsonl"})
             return report
         if not os.path.lexists(project / RECEIPT):
             if os.path.lexists(project / ".codex"):
@@ -317,11 +353,29 @@ def codex_project_status(target: str | Path) -> dict[str, Any]:
                 raise ValueError(f"Codex project directory ownership conflict: {relative}")
         for link in record["links"]:
             _observe_link(project, link)
-        if {path.name for path in (project / ".codex").iterdir()} != {"agents"} or (
+        if record["schema_version"] == 2:
+            from .codex_files import observe_file
+            agents = project / ".codex/agents"
+            if not stat.S_ISDIR(_check_path(agents, owned=True).st_mode):
+                raise ValueError("Codex agent directory must be ordinary")
+            modified = []
+            for item in record["files"]:
+                path = project / item["path"]
+                _case_conflict(path.parent, path.name)
+                source = Path(runtime["fabric_home"]) / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY / path.name
+                if hashlib.sha256(source.read_bytes()).hexdigest() != item["sha256"]:
+                    raise ValueError(f"Codex baseline differs from pinned release: {path.name}")
+                observed = observe_file(path)
+                if observed is None or observed["sha256"] != item["sha256"]:
+                    modified.append(item["path"])
+            report.update({"file_installation": "installed", "ownership": RECEIPT,
+                           "links_observed": len(record["links"]), "modified_files": modified})
+            return report
+        if (
             {path.name for path in (project / ".codex/agents").iterdir()}
             != {f"{persona}.toml" for persona in PERSONAS.values()}
         ):
-            raise ValueError("Unmanaged config, instructions or agents appeared in owned .codex scope")
+            raise ValueError("Unmanaged agents appeared in the linked release")
         report.update({"file_installation": "installed", "ownership": RECEIPT, "links_observed": len(record["links"])})
     except (OSError, ValueError) as error:
         report.update({"file_installation": "invalid", "error": str(error)})

@@ -56,6 +56,7 @@ class HistoricalAdapterUpdateTest(unittest.TestCase):
             adapter_preview = subprocess.run([*adapter, "--preview", "--json"], capture_output=True, text=True, check=True)
             subprocess.run([*adapter, "--apply", "--expected-preview-sha256", json.loads(adapter_preview.stdout)["preview_sha256"], "--json"],
                            capture_output=True, text=True, check=True)
+            (project / ".codex/config.toml").write_bytes(b"owner configuration")
             database = project / ".agent-fabric/memory.db"
             shutil.copyfile(phases.SOURCE / "tests/fixtures/fabric-0.1.31-memory.sqlite", database)
             (project / "owner-data.bin").write_bytes(bytes(range(256)))
@@ -73,3 +74,9 @@ class HistoricalAdapterUpdateTest(unittest.TestCase):
                 self.assertEqual((project / name).read_bytes(), data, name)
             rows = preservation.existing_table_rows(database, {name: cols for name, (cols, _) in memory_before.items()})
             self.assertEqual(rows, {name: data for name, (_, data) in memory_before.items()})
+            with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
+                migration = project_update.project_codex_migration_preview(project)
+                project_update.migrate_project_codex(project, expected_preview_sha256=migration["preview_sha256"], offline_confirmed=True)
+            self.assertEqual((project / ".codex/config.toml").read_bytes(), b"owner configuration")
+            self.assertFalse((project / ".codex/agents").is_symlink())
+            self.assertEqual(codex_project.codex_project_status(project)["file_installation"], "installed")
