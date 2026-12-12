@@ -4,6 +4,12 @@ Entries summarize changes in the repository by the version declared in
 `pyproject.toml`. A source entry records code history. Use
 `project context <project> --json` to check the version a particular project runs.
 
+## 0.1.36 source
+
+- Added an evidenced Guard retry abandonment path that preserves incident
+  history, releases the matching lock and prevents retry reuse without
+  recording a false success.
+
 ## 0.1.35 source
 
 - Added a read-only observation view for multiple Fabric tasks and their
