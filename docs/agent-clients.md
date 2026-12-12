@@ -32,9 +32,10 @@ Inspect `project codex-status`: `file_installation` is separate from
 reports `invalid`; an interrupted install retains pending ownership for manual
 inspection. App visibility is not inferred from link existence.
 
-Root uses the entry only for routing and recovery. Transfer to Socrates is manual and
-requires a real separate Desktop chat and its actual thread ID. Missing identity or
-exact reopening means stop. Native subagent labels, synthetic IDs and undocumented
+Root handles routing, recovery and observation and remains the owner's contact.
+Transfer to Socrates requires a real separate Desktop chat and its actual thread ID;
+use supported client capabilities when authorized and report unavailable ones. Missing
+identity or exact reopening stops that handoff. Native subagent labels, synthetic IDs and undocumented
 Desktop API calls are not substitutes. See [pinned source evidence](client-adapter-evidence.md#project-local-codex-source-contract)
 and [next-machine validation](using-fabric.md#project-local-codex-next-machine-validation).
 

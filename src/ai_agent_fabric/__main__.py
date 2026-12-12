@@ -17,7 +17,7 @@ from .task_specs import approve_planned_task, approval_preview, archive_task, at
 from .harness import close_retrospective, flush_guard_traces, health_report, record_checkpoint, resume_snapshot, retrospective_input
 from .maintenance import apply_candidate, candidate_digest, inspect_operation, preview_candidate, parse_candidate, _safe_path
 from .socrates import diagnose
-from .entrypoints import archive_completed_task, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
+from .entrypoints import archive_completed_task, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
 from .socrates import record_guard_failure, record_harness_signal, resolve_guard, transition_step
 from .project_install import install_project, project_install_preview, restrict_runtime_command
@@ -70,6 +70,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     restore.add_argument("task_id", nargs="?", help="Task id, exact title, or one-based number from the restore task list")
     restore.add_argument("--home", type=Path, default=default_fabric_home())
     restore.add_argument("--json", action="store_true")
+    observe = sub.add_parser("observe", help="Read independent durable snapshots for explicit task IDs; does not monitor chats")
+    observe.add_argument("target", type=Path)
+    observe.add_argument("task_ids", nargs="+", help="Exact task IDs")
+    observe.add_argument("--home", type=Path, default=default_fabric_home())
+    observe.add_argument("--json", action="store_true")
     recover = sub.add_parser("recover-unicode-package", help="Preview or migrate one legacy Unicode task package into a safe ASCII Socrates lifecycle")
     recover.add_argument("target", type=Path)
     recover.add_argument("source", help="Exact existing directory name below docs/specs/active")
@@ -507,6 +512,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         require_bound_project(args.target, args.home)
         picker = restore_picker(args.target, args.task_id)
         result = restore_task(args.target, picker["task_id"]) if picker["route"] == "restore" else picker
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "observe":
+        require_bound_project(args.target, args.home)
+        result = observe_tasks(args.target, args.task_ids)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "recover-unicode-package":
         require_bound_project(args.target, args.home)

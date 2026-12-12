@@ -6,7 +6,8 @@
 
 Root coordinates creation or recovery of the separate Socrates chat using the
 selected entry path. The Codex plugin uses its supported handoff. The project-only
-Codex adapter requires explicit manual transfer to a real Desktop project chat.
+Codex adapter requires explicit transfer to a real Desktop project chat using supported
+client capabilities and actual identities.
 Socrates verifies its client thread identity and claims the task before classifying
 work, restoring task state, selecting capabilities or delegating. It coordinates
 implementation and independent review through specialists and records transitions
@@ -40,6 +41,14 @@ When a task is not progressing, inspect its durable state and report the observe
 reason and recommended next action. `socrates diagnose <project> --session
 <task-id> --json` is a read-only view of the lifecycle and Guard evidence; it does
 not itself retry, resolve a Guard or establish that an external operation succeeded.
+
+Report significant progress, questions, blockers, required decisions and completion
+visibly in this chat, including reason and next action, for Root to observe. Present
+the exact approval preview for Root's delegated decision. Do not repeatedly request
+authority already granted; preserve distinct approval and rollout boundaries. Record
+only actually observed decisions and acknowledge their receipt. Root is the owner's
+point of contact; do not direct the owner to monitor this chat. Client permissions
+still govern any cross-chat send. See [Root observation](../workflow.md#root-observation-and-communication).
 
 For an explicitly enabled maintenance capability, an already approved task can bind a
 specific candidate digest in its specification. After inspecting the candidate and its

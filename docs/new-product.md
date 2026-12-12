@@ -65,8 +65,9 @@ the prepared task and includes its activation packet.
 
 - **Codex plugin**. Root follows the installed Start skill to create or reopen
   the separate project chat and deliver the request and activation packet.
-- **Project-only adapter**. Root asks you to create a separate Desktop project
-  chat or reopen the exact saved one. Transfer the entire request, pinned
+- **Project-only adapter**. Root uses supported, authorized client capabilities to
+  create a separate Desktop project chat or reopen the exact saved one, and reports
+  unavailable capabilities. Transfer the entire request, pinned
   project context, the New Product skill and Socrates profile from the pinned
   release, and the task package reference to that chat.
 
@@ -74,7 +75,8 @@ Only the separate chat can claim the task with its actual thread ID from the
 client. Use the returned activation packet and run the pinned launcher's
 `socrates claim <project-root> --session <task-id> --thread-id <actual-thread-id> --json`.
 If the chat, actual identity or exact reopening is unavailable, keep the task
-at the handoff boundary. Root stops after entry. A native specialist or a
+at the handoff boundary. Root remains the owner's contact and observes the task.
+A native specialist or a
 persona name cannot provide a Desktop thread identity.
 
 ## Explore the idea with Socrates

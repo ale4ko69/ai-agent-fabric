@@ -4,9 +4,9 @@ This is the operator guide for a person using a bound project through Codex, Cop
 or Claude. It describes what the task commands do, who decides after a failure, and
 when Fabric behaviour is actually live.
 
-If `start` or `restore` fails in Codex, Root stops project work. It may only report
-the failure or run the explicit Fabric recovery path; it must not execute the task in
-place of the task-local Socrates lifecycle.
+If `start` or `restore` fails in Codex, Root reports the failure and may use the
+explicit Fabric recovery path; it must not execute that task in place of Socrates.
+Root remains the owner's contact and continues observing other tasks.
 
 ## Project-local Codex next-machine validation
 
@@ -36,12 +36,13 @@ On the next computer, with a reviewed fresh runtime and explicit owner approval:
 4. Invoke the governed project entry as Root. Preview a bounded throwaway task and
    create it only after approval. Verify the task is awaiting its separate Socrates
    chat and Root has not planned, implemented, delegated or claimed it.
-5. **Explicit/manual transfer:** the owner creates a real separate project chat or
-   reopens the exact previously bound one, then transfers the task id, pinned
-   context, Socrates companion and activation packet. Obtain that chat's real
+5. **Explicit transfer:** use an actually supported client capability and owner
+   authorization to create a real separate project chat or reopen the exact bound
+   one, then transfer the task id, pinned context, Socrates companion and activation
+   packet. If unavailable, report the actual owner action required. Obtain that chat's real
    Desktop thread ID from an actually available identity surface. Never use a
    synthetic identifier, chat title, guessed URL, native agent id or undocumented
-   `create_thread`/reopen API. Only that separate chat runs `socrates claim`.
+   or unsupported creation/reopen API. Only that separate chat runs `socrates claim`.
 6. If creation, real identity or exact reopening is unavailable, stop and leave the
    task pending. Do not have Root claim on another chat's behalf. The existing claim
    command checks durable binding consistency; it trusts the supplied identifier
@@ -87,7 +88,7 @@ flowchart TD
     count -->|0| intake["Ask for title and work class"]
     intake --> start["start --apply\ncreates package and Socrates-chat request"]
     start --> handoff{"Entry path"}
-    handoff -->|project-only Codex| manual["Owner manually creates or reopens the separate chat"]
+    handoff -->|project-only Codex| manual["Use supported creation or reopening; report unavailable capabilities"]
     handoff -->|supported Codex plugin| plugin["Root follows the plugin handoff"]
     manual --> chat["Separate Socrates chat"]
     plugin --> chat

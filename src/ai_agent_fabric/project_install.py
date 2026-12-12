@@ -502,7 +502,7 @@ def restrict_runtime_command(args: Any, project_root: Path) -> None:
     if Path(__file__).resolve().parents[2] != Path(record["fabric_home"]) / "releases" / record["fabric_release"]:
         raise ValueError("Project runtime launcher is pinned to one release")
     allowed = {
-        "detect", "detect-client", "preflight", "work", "start", "restore",
+        "detect", "detect-client", "preflight", "work", "start", "restore", "observe",
         "recover-unicode-package", "memory", "guards", "socrates", "secret", "spec", "harness", "project",
     }
     if args.command not in allowed or (

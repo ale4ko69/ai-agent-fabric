@@ -31,6 +31,12 @@ command or querying a tracker or remote service. Task-level `restore` returns th
 durable context and Socrates chat request; the claimed chat, not root restore, owns
 subsequent lifecycle work and pending trace delivery.
 
+`observe <project> <task-id>... --json` reads independent active or archived task snapshots and
+reports unavailable or conflicting claimed bindings and errors per task. It does
+not write memory, inspect the client, monitor a chat, or deliver a decision. Root
+must reconcile these snapshots with supported client observation as described in
+[Root observation](workflow.md#root-observation-and-communication).
+
 ## Guard failures
 
 Concrete failures are stored separately from generic memory records in
