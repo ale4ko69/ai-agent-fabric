@@ -11,7 +11,7 @@ const validData = {
   guards: x => array(x, v => object(v) && string(v.task_id) && ['failure', 'outcome', 'resolution'].includes(v.kind) && optional(v.status) && optional(v.recorded_at)),
   roles: x => array(x, v => object(v) && string(v.id) && string(v.persona) && string(v.purpose) && string(v.activation) && array(v.capabilities, string)),
   health: x => object(x) && ['current', 'migration-required', 'missing'].includes(x.memory_schema) && typeof x.release_present === 'boolean',
-  harness: x => object(x) && Number.isSafeInteger(x.snapshot_start) && x.snapshot_start >= 0 && Number.isSafeInteger(x.snapshot_end) && x.snapshot_end >= 0 && string(x.snapshot_sha256) && string(x.generated_at),
+  harness: x => object(x) && Number.isSafeInteger(x.snapshot_start) && x.snapshot_start >= 0 && Number.isSafeInteger(x.snapshot_end) && x.snapshot_end >= x.snapshot_start && string(x.snapshot_sha256) && string(x.generated_at) && ((x.signals === undefined && x.signal_count === undefined) || (Number.isSafeInteger(x.signal_count) && x.signal_count >= 0 && array(x.signals, s => object(s) && string(s.at) && string(s.category) && optional(s.task_id) && optional(s.artifact)) && x.signals.length <= 100 && x.signal_count >= x.signals.length)),
 };
 
 export function exportFreshness(timestamp, now = Date.now()) {
