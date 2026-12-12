@@ -64,6 +64,8 @@ class HistoricalAdapterUpdateTest(unittest.TestCase):
             preview = project_update.project_update_preview(project, phases.SOURCE)
             self.assertEqual(preview["from_release"], "0.1.31")
             self.assertEqual(preview["adapter"]["state"], "installed")
+            self.assertEqual(len(preview["adapter"]["old_links"]), 3)  # historical v1 adapter
+            self.assertEqual(len(preview["adapter"]["new_links"]), 3)
             with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
                 result = project_update.update_project_only(project, phases.SOURCE,
                     expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)

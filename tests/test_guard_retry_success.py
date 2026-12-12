@@ -80,7 +80,7 @@ class GuardRetrySuccessTest(unittest.TestCase):
     def test_transaction_failure_preserves_lock_and_history(self):
         self.record_failure()
         with closing(sqlite3.connect(self.project / ".agent-fabric/memory.db")) as db:
-            db.execute("CREATE TRIGGER abort_retry_delete BEFORE DELETE ON guard_incidents_v15 BEGIN SELECT RAISE(ABORT, 'injected'); END")
+            db.execute("CREATE TRIGGER abort_retry_delete BEFORE DELETE ON guard_incidents_v16 BEGIN SELECT RAISE(ABORT, 'injected'); END")
             db.commit()
         with self.assertRaises(sqlite3.IntegrityError):
             self.success()
@@ -115,15 +115,16 @@ class GuardRetrySuccessTest(unittest.TestCase):
         with closing(sqlite3.connect(database)) as db:
             # Model the old persistent table and active retry at schema 14.
             db.execute("DROP VIEW guard_incidents")
-            db.execute("DROP INDEX guard_incidents_v15_active")
-            db.execute("ALTER TABLE guard_incidents_v15 RENAME TO guard_incidents")
+            db.execute("DROP VIEW guard_incidents_v15")
+            db.execute("DROP INDEX guard_incidents_v16_active")
+            db.execute("ALTER TABLE guard_incidents_v16 RENAME TO guard_incidents")
             db.execute("CREATE UNIQUE INDEX guard_incidents_active ON guard_incidents(session_id, guard) WHERE status='retrying'")
             db.execute("PRAGMA user_version=14")
             db.commit()
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             migrate_connection(db)
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(db.execute("SELECT incident_id FROM guard_incidents_v15").fetchone()[0], "incident-1")
             db.rollback()
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
@@ -160,7 +161,7 @@ class GuardRetrySuccessTest(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 old.migrate_connection(db)
             db.rollback()
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(db.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()[0], "view")
         finally:
             db.close()
@@ -170,8 +171,9 @@ class GuardRetrySuccessTest(unittest.TestCase):
         database = self.project / ".agent-fabric/memory.db"
         with closing(sqlite3.connect(database)) as db:
             db.execute("DROP VIEW guard_incidents")
-            db.execute("DROP INDEX guard_incidents_v15_active")
-            db.execute("ALTER TABLE guard_incidents_v15 RENAME TO guard_incidents")
+            db.execute("DROP VIEW guard_incidents_v15")
+            db.execute("DROP INDEX guard_incidents_v16_active")
+            db.execute("ALTER TABLE guard_incidents_v16 RENAME TO guard_incidents")
             db.execute("CREATE UNIQUE INDEX guard_incidents_active ON guard_incidents(session_id, guard) WHERE status='retrying'")
             db.execute("PRAGMA user_version=14")
             db.commit()

@@ -72,14 +72,20 @@ class UpdatePhaseInterruptionTest(unittest.TestCase):
                                 expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
                             self.assertEqual(result["status"], "repaired")
                     self.assertEqual((project / "owner-data.txt").read_bytes(), b"owner data")
-                    expected_release, expected_schema = (("0.1.31", 13) if mode == "rollback" else ("0.1.35", 15))
+                    expected_release, expected_schema = (("0.1.31", 13) if mode == "rollback" else ("0.1.35", 16))
                     self.assertEqual(project_install.load_project_installation(project)["fabric_release"], expected_release)
                     with closing(sqlite3.connect(project / ".agent-fabric/memory.db")) as connection:
                         self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], expected_schema)
                         self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
 
     def test_recover_after_each_owned_adapter_link(self):
-        for index in range(3):
+        # Discover the installed adapter's actual owned links from its preview.
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve() / "project"
+            self._install_legacy(project)
+            link_count = len(codex_project.codex_project_preview(project)["links"])
+            self.assertEqual(link_count, 2)  # v2 uses files for agents and two skill links
+        for index in range(link_count):
             for mode in ("repair", "rollback"):
                 print(f"adapter-link={index} recovery={mode}", flush=True)
                 with self.subTest(link=index, recovery=mode), tempfile.TemporaryDirectory() as directory:
