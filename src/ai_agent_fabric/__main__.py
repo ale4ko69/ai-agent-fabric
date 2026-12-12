@@ -396,6 +396,14 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_update.add_argument("--expected-preview-sha256")
     project_update.add_argument("--offline-confirmed", action="store_true")
     project_update.add_argument("--json", action="store_true")
+    project_update_many = project_sub.add_parser("update-many", help="Review and coordinate project-only updates")
+    project_update_many.add_argument("targets", nargs="+")
+    project_update_many.add_argument("--source", required=True)
+    many_mode = project_update_many.add_mutually_exclusive_group(required=True)
+    many_mode.add_argument("--preview", action="store_true")
+    many_mode.add_argument("--apply", action="store_true")
+    project_update_many.add_argument("--offline-confirmed", action="store_true", help="Assert a maintained offline window covering every affected worktree")
+    project_update_many.add_argument("--json", action="store_true")
     project_recover = project_sub.add_parser("recover", help="Preview or recover a pending project-only update")
     project_recover.add_argument("target")
     project_recover.add_argument("--source", required=True)
@@ -898,6 +906,28 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         except (OSError, ValueError) as error:
             parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "project" and args.project_command == "update-many":
+        if not project_bootstrap:
+            parser.error("Project updates require the trusted source runner")
+        if args.preview and args.offline_confirmed:
+            parser.error("Preview does not accept offline confirmation")
+        from .project_update_many import update_many, update_many_preview
+        try:
+            if args.preview:
+                result = update_many_preview(args.targets, args.source)
+            else:
+                def review(preview):
+                    if not sys.stdin.isatty():
+                        raise ValueError("Interactive review is required; no supported agent decision bridge is available")
+                    print(json.dumps(preview, ensure_ascii=False, indent=2), file=sys.stderr)
+                    print("Approve this exact preview? Type yes to proceed: ", end="", file=sys.stderr, flush=True)
+                    return input().strip() == "yes"
+                result = update_many(args.targets, args.source, offline_confirmed=args.offline_confirmed, review=review)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+        if result.get("status") in {"blocked", "failed", "declined"}:
+            raise SystemExit(1)
     elif args.command == "project" and args.project_command in {"update", "recover"}:
         if not project_bootstrap:
             parser.error("Project update and recovery require python -I -S -B scripts/run-fabric.py from trusted source")

@@ -402,7 +402,7 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
             raise ValueError(f"Update temporary path already exists: {relative}")
     planned_paths = [*_runtime_exclude_paths(files), UPDATE_JOURNAL, UPDATE_DIRECTORY, UPDATE_LOCK,
                      UPDATE_COMMITTED, UPDATE_CLEAN, *temporary_paths, *agent_stage_paths]
-    git = project_git_plan(project, environment, planned_paths, reserved=(RUNTIME_DIRECTORY,))
+    git = project_git_plan(project, environment, planned_paths, reserved=(RUNTIME_DIRECTORY,), allow_shared=True)
     stat = project.stat()
     plan = {
         "schema_version": 1, "project_root": str(project), "source_root": str(source),
@@ -720,6 +720,16 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
     git = plan["git"]
     if git.get("paths") != expected_git_paths or git.get("status") not in {"not-a-git-worktree", "already-covered", "append"}:
         raise ValueError("Unexpected journal Git plan")
+    shared = git.get("shared_worktrees")
+    if shared is not None:
+        if (git["status"] != "append" or not isinstance(shared, dict)
+                or set(shared) != {"pre", "post", "future_paths_affected"}
+                or shared["future_paths_affected"] is not True
+                or not isinstance(shared["pre"], dict) or not isinstance(shared["post"], dict)
+                or set(shared["pre"]) != {"roots", "siblings"}
+                or set(shared["post"]) != {"roots", "siblings"}
+                or shared["pre"]["roots"] != shared["post"]["roots"]):
+            raise ValueError("Invalid shared-worktree journal evidence")
     if not isinstance(payload["git"], dict) or set(payload["git"]) != {"old", "new"}:
         raise ValueError("Invalid journal Git preimages")
     if git["status"] == "append":
@@ -1218,12 +1228,20 @@ def _switch_git_exclusions(project: Path, payload: dict[str, Any], expected_jour
     git = payload["plan"]["git"]
     if git["status"] != "append":
         return
-    from .project_git import _exclude_bytes, _replace_excludes
+    from .project_git import _exclude_bytes, _replace_excludes, _require_unshared_exclude, _shared_observation
     path = Path(git["exclude"])
     old = None if payload["git"]["old"] is None else base64.b64decode(payload["git"]["old"], validate=True)
     new = base64.b64decode(payload["git"]["new"], validate=True)
     current = _exclude_bytes(path)
+    shared = git.get("shared_worktrees")
+    def verify_worktrees(phase: str) -> None:
+        environment = detect_environment()
+        if shared is None:
+            _require_unshared_exclude(project, environment)
+        elif _shared_observation(project, environment, git["paths"], tuple(git.get("reserved", ()))) != shared[phase]:
+            raise ValueError(f"Linked worktrees changed from the reviewed {phase} state")
     if current == new:
+        verify_worktrees("post")
         return
     if current != old:
         raise ValueError("Git exclusions changed outside the project update")
@@ -1234,7 +1252,9 @@ def _switch_git_exclusions(project: Path, payload: dict[str, Any], expected_jour
         _check_path(journal, owned=True)
         if journal.read_bytes() != expected_journal:
             raise ValueError("Project update journal changed during Git publication")
+        verify_worktrees("pre")
     _replace_excludes(path, old, new, verify)
+    verify_worktrees("post")
 
 
 def _write_marker(project: Path, name: str, journal: bytes, status: str) -> None:
@@ -1263,6 +1283,11 @@ def _verify_transition(project: Path, payload: dict[str, Any], files: dict[str, 
         if not stat.S_ISREG(_check_path(path, owned=True).st_mode) or path.read_bytes() != data:
             raise ValueError(f"New release does not match the journal: {name}")
     plan = payload["plan"]
+    git = plan["git"]
+    if git.get("shared_worktrees") is not None:
+        from .project_git import _shared_observation
+        if _shared_observation(project, detect_environment(), git["paths"], tuple(git.get("reserved", ()))) != git["shared_worktrees"]["post"]:
+            raise ValueError("Linked worktrees changed before update verification")
     distribution._validate_installed_release(project / RUNTIME_DIRECTORY, plan["to_release"])
     load_project_installation(project)
     if plan["adapter"]["state"] == "installed" and codex_project_status(project)["file_installation"] != "installed":
@@ -1286,6 +1311,11 @@ def _cleanup_committed(project: Path, payload: dict[str, Any], files: dict[str, 
     """Idempotently remove only verified old release and staging evidence."""
     _require_offline(project, True)
     plan = payload["plan"]
+    git = plan["git"]
+    if git.get("shared_worktrees") is not None:
+        from .project_git import _shared_observation
+        if _shared_observation(project, detect_environment(), git["paths"], tuple(git.get("reserved", ()))) != git["shared_worktrees"]["post"]:
+            raise ValueError("Linked worktrees changed before update cleanup")
     old_prefix = f"{RUNTIME_DIRECTORY}/releases/{plan['from_release']}"
     manifest_data = base64.b64decode(payload["old_manifest"], validate=True)
     manifest = json.loads(manifest_data.decode("utf-8"))
@@ -1715,15 +1745,26 @@ def rollback_project_only(target: str | Path, source_root: str | Path, *, expect
                 _switch_link(project, new_link, old_link)
             git = payload["plan"]["git"]
             if git["status"] == "append":
-                from .project_git import _exclude_bytes, _replace_excludes
+                from .project_git import _exclude_bytes, _replace_excludes, _require_unshared_exclude, _shared_observation
                 path = Path(git["exclude"])
                 before = None if payload["git"]["old"] is None else base64.b64decode(payload["git"]["old"], validate=True)
                 after = base64.b64decode(payload["git"]["new"], validate=True)
                 current = _exclude_bytes(path)
                 if current == after:
-                    _replace_excludes(path, after, before, lambda: _assert_journal(project, journal))
+                    def verify_git_rollback() -> None:
+                        _assert_journal(project, journal)
+                        shared = git.get("shared_worktrees")
+                        if shared is None:
+                            _require_unshared_exclude(project, detect_environment())
+                        elif _shared_observation(project, detect_environment(), git["paths"], tuple(git.get("reserved", ()))) != shared["post"]:
+                            raise ValueError("Linked worktrees changed from the reviewed post state")
+                    _replace_excludes(path, after, before, verify_git_rollback)
+                    if git.get("shared_worktrees") is not None and _shared_observation(project, detect_environment(), git["paths"], tuple(git.get("reserved", ()))) != git["shared_worktrees"]["pre"]:
+                        raise ValueError("Linked worktrees changed after Git rollback; retain the journal")
                 elif current != before:
                     raise ValueError("Git exclusions changed outside the pending update")
+                elif git.get("shared_worktrees") is not None and _shared_observation(project, detect_environment(), git["paths"], tuple(git.get("reserved", ()))) != git["shared_worktrees"]["pre"]:
+                    raise ValueError("Linked worktrees changed from the reviewed pre state")
             _remove_staged_for_rollback(project, payload["plan"], files, journal)
             observe_runtime_git_ownership(project)
             connection.commit()

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import codex_project, distribution, project_install, project_update
+from ai_agent_fabric import codex_project, distribution, project_git, project_install, project_update
 
 SOURCE = Path(__file__).resolve().parents[1]
 
@@ -27,6 +27,126 @@ class UpdatePhaseInterruptionTest(unittest.TestCase):
             project_install.install_project(project, SOURCE, "codex", expected_preview_sha256=preview["preview_sha256"])
         shutil.copyfile(SOURCE / "tests/fixtures/fabric-0.1.31-memory.sqlite", project / ".agent-fabric/memory.db")
         (project / "owner-data.txt").write_bytes(b"owner data")
+
+    def test_shared_exclude_crash_conflict_and_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve() / "project"
+            self._install_legacy(project)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+            git("add", "owner-data.txt")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+            sibling = Path(directory).resolve() / "sibling"
+            git("worktree", "add", "--detach", str(sibling), "HEAD")
+            exclude = project / ".git/info/exclude"
+            before = exclude.read_bytes()
+            preview = project_update.project_update_preview(project, SOURCE)
+            self.assertIn("shared_worktrees", preview["git"])
+            original_replace = project_git._replace_excludes
+            def crash_after_publication(*args, **kwargs):
+                original_replace(*args, **kwargs)
+                raise OSError("injected after exclude publication")
+            with (mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]),
+                  mock.patch.object(project_git, "_replace_excludes", side_effect=crash_after_publication)):
+                with self.assertRaisesRegex(OSError, "injected after exclude publication"):
+                    project_update.update_project_only(project, SOURCE, expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
+            self.assertNotEqual(exclude.read_bytes(), before)
+            pending = project_update.project_recovery_preview(project, SOURCE)
+            conflict = sibling / project_update.UPDATE_JOURNAL
+            conflict.parent.mkdir(parents=True, exist_ok=True)
+            conflict.write_bytes(b"sibling owner")
+            with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
+                with self.assertRaisesRegex(ValueError, "worktrees changed"):
+                    project_update.rollback_project_only(project, SOURCE, expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
+            self.assertEqual(conflict.read_bytes(), b"sibling owner")
+            self.assertNotEqual(exclude.read_bytes(), before)
+            conflict.unlink()
+            conflict.parent.rmdir()
+            pending = project_update.project_recovery_preview(project, SOURCE)
+            with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
+                result = project_update.rollback_project_only(project, SOURCE, expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
+            self.assertEqual(result["status"], "rolled-back")
+            self.assertEqual(exclude.read_bytes(), before)
+
+    def test_shared_exclude_crash_then_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve() / "project"
+            self._install_legacy(project)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+            git("add", "owner-data.txt")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+            sibling = Path(directory).resolve() / "sibling"
+            git("worktree", "add", "--detach", str(sibling), "HEAD")
+            exclude = project / ".git/info/exclude"
+            before = exclude.read_bytes()
+            preview = project_update.project_update_preview(project, SOURCE)
+            self.assertIn("shared_worktrees", preview["git"])
+            original_replace = project_git._replace_excludes
+            def crash_after_publication(*args, **kwargs):
+                original_replace(*args, **kwargs)
+                raise OSError("injected after exclude publication")
+            with (mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]),
+                  mock.patch.object(project_git, "_replace_excludes", side_effect=crash_after_publication)):
+                with self.assertRaisesRegex(OSError, "injected after exclude publication"):
+                    project_update.update_project_only(project, SOURCE, expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
+            pending = project_update.project_recovery_preview(project, SOURCE)
+            with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
+                result = project_update.repair_project_only(project, SOURCE, expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
+            self.assertEqual(result["status"], "repaired")
+            self.assertTrue(exclude.read_bytes().startswith(before))
+            self.assertEqual((sibling / "owner-data.txt").read_bytes(), b"owner data")
+
+    def test_shared_exclude_crashes_before_publish_after_check_and_during_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve() / "project"
+            self._install_legacy(project)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+            git("add", "owner-data.txt")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+            sibling = Path(directory).resolve() / "sibling"
+            git("worktree", "add", "--detach", str(sibling), "HEAD")
+            exclude = project / ".git/info/exclude"
+            before = exclude.read_bytes()
+            preview = project_update.project_update_preview(project, SOURCE)
+            self.assertIn("shared_worktrees", preview["git"])
+            with (mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]),
+                  mock.patch.object(project_git, "_replace_excludes", side_effect=OSError("before publish"))):
+                with self.assertRaisesRegex(OSError, "before publish"):
+                    project_update.update_project_only(project, SOURCE, expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
+            self.assertEqual(exclude.read_bytes(), before)
+            pending = project_update.project_recovery_preview(project, SOURCE)
+            with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
+                result = project_update.rollback_project_only(project, SOURCE, expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
+            self.assertEqual(result["status"], "rolled-back")
+
+            preview = project_update.project_update_preview(project, SOURCE)
+            original_switch = project_update._switch_git_exclusions
+            def crash_after_check(*args, **kwargs):
+                original_switch(*args, **kwargs)
+                raise OSError("after post-state check")
+            with (mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]),
+                  mock.patch.object(project_update, "_switch_git_exclusions", side_effect=crash_after_check)):
+                with self.assertRaisesRegex(OSError, "after post-state check"):
+                    project_update.update_project_only(project, SOURCE, expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
+            self.assertNotEqual(exclude.read_bytes(), before)
+            pending = project_update.project_recovery_preview(project, SOURCE)
+            original_replace = project_git._replace_excludes
+            def crash_after_rollback_replace(*args, **kwargs):
+                original_replace(*args, **kwargs)
+                raise OSError("during rollback")
+            with (mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]),
+                  mock.patch.object(project_git, "_replace_excludes", side_effect=crash_after_rollback_replace)):
+                with self.assertRaisesRegex(OSError, "during rollback"):
+                    project_update.rollback_project_only(project, SOURCE, expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
+            self.assertEqual(exclude.read_bytes(), before)
+            pending = project_update.project_recovery_preview(project, SOURCE)
+            with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
+                result = project_update.rollback_project_only(project, SOURCE, expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
+            self.assertEqual(result["status"], "rolled-back")
+            self.assertEqual(exclude.read_bytes(), before)
+            self.assertEqual((sibling / "owner-data.txt").read_bytes(), b"owner data")
 
     def test_recover_after_each_forward_phase(self):
         cases = [

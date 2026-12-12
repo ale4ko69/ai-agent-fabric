@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import os
 from pathlib import Path
 import shutil
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import codex_project, project_git, project_git_cleanup, project_install
+from ai_agent_fabric import codex_project, project_git, project_git_cleanup, project_install, project_update
 from ai_agent_fabric.environment import detect_environment
 
 
@@ -231,6 +232,136 @@ class ProjectGitTest(unittest.TestCase):
                 project_git.project_git_plan(worktree, env, paths)
         self.exclude.write_text("\n".join("/" + path for path in paths) + "\n", encoding="ascii")
         self.assertEqual(project_git.project_git_plan(linked, env, paths)["status"], "already-covered")
+
+    def test_update_publication_and_resume_refuse_new_linked_worktree(self) -> None:
+        (self.project / "fixture").write_bytes(b"worktree")
+        self.commit()
+        original = self.exclude.read_bytes()
+        replacement = original + b"/generated\n"
+        journal = self.project / project_update.UPDATE_JOURNAL
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"journal")
+        payload = {
+            "plan": {"git": {"status": "append", "exclude": str(self.exclude)}},
+            "git": {"old": base64.b64encode(original).decode(),
+                    "new": base64.b64encode(replacement).decode()},
+        }
+        self.git("worktree", "add", "--detach", str(self.base / "linked"), "HEAD")
+        with self.assertRaisesRegex(ValueError, "shared by linked worktrees"):
+            project_update._switch_git_exclusions(self.project, payload, b"journal")
+        self.assertEqual(self.exclude.read_bytes(), original)
+        self.assertFalse(self.exclude.with_name("exclude.lock").exists())
+        self.exclude.write_bytes(replacement)
+        with self.assertRaisesRegex(ValueError, "shared by linked worktrees"):
+            project_update._switch_git_exclusions(self.project, payload, b"journal")
+        self.assertEqual(self.exclude.read_bytes(), replacement)
+
+    def test_shadow_shared_exclusion_rejects_hiding_existing_sibling_data(self) -> None:
+        (self.project / "fixture").write_bytes(b"worktree")
+        self.commit()
+        linked = self.base / "linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        paths = ["generated"]
+        environment = detect_environment()
+        evidence = project_git._shared_exclude_evidence(
+            self.project, environment, paths, ["/generated"], self.exclude.read_bytes()
+        )
+        self.assertTrue(evidence["future_paths_affected"])
+        (linked / "generated").write_text("owner data", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "hide sibling content"):
+            project_git._shared_exclude_evidence(
+                self.project, environment, paths, ["/generated"], self.exclude.read_bytes()
+            )
+
+    def test_shared_exclude_unicode_and_nested_negation(self) -> None:
+        (self.project / "fixture").write_bytes(b"worktree")
+        self.commit()
+        linked = self.base / "linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        generated = linked / "generated"
+        generated.mkdir()
+        (generated / "данные.txt").write_bytes(b"owner")
+        (linked / ".gitignore").write_text("/generated/\n", encoding="utf-8")
+        env = detect_environment()
+        evidence = project_git._shared_exclude_evidence(self.project, env, ["generated"], ["/generated"], self.exclude.read_bytes())
+        self.assertTrue(evidence["future_paths_affected"])
+        (linked / ".gitignore").write_text("", encoding="utf-8")
+        (generated / ".gitignore").write_text("!данные.txt\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "negated ignore"):
+            project_git._shared_exclude_evidence(self.project, env, ["generated"], ["/generated"], self.exclude.read_bytes())
+
+    def test_shared_exclude_rejects_symlink_and_unrepresentable_rules(self) -> None:
+        with self.assertRaisesRegex(ValueError, "newline"):
+            project_git._anchored_rule("owner\n/generated")
+        with self.assertRaisesRegex(ValueError, "newline"):
+            project_git._anchored_rule("owner\r/generated")
+        (self.project / "fixture").write_bytes(b"worktree")
+        self.commit()
+        linked = self.base / "linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        try:
+            os.symlink(self.base, linked / "generated", target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"Host cannot create directory symlinks: {error}")
+        with self.assertRaisesRegex(ValueError, "worktree link"):
+            project_git._shared_exclude_evidence(self.project, detect_environment(), ["generated"], ["/generated"], self.exclude.read_bytes())
+
+    def test_shared_exclude_refuses_non_equivalent_git_config(self) -> None:
+        (self.project / "fixture").write_bytes(b"worktree")
+        self.commit()
+        linked = self.base / "linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        included = self.project / "conditional-config"
+        included.write_text("[core]\n\tignoreCase = true\n", encoding="utf-8")
+        self.git("config", "--local", "include.path", "../conditional-config")
+        with self.assertRaisesRegex(ValueError, "Shadow Git configuration"):
+            project_git._shared_exclude_evidence(self.project, detect_environment(), ["generated"], ["/generated"], self.exclude.read_bytes())
+
+    def test_reviewed_shared_exclusion_is_rechecked_across_publication(self) -> None:
+        (self.project / "fixture").write_bytes(b"worktree")
+        self.commit()
+        linked = self.base / "linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        original = self.exclude.read_bytes()
+        environment = detect_environment()
+        git = project_git.project_git_plan(self.project, environment, ["generated"], allow_shared=True)
+        replacement = original + b"# AI Agent Fabric project installation\n/generated\n"
+        journal = self.project / project_update.UPDATE_JOURNAL
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"journal")
+        payload = {"plan": {"git": git}, "git": {"old": base64.b64encode(original).decode(),
+                   "new": base64.b64encode(replacement).decode()}}
+        project_update._switch_git_exclusions(self.project, payload, b"journal")
+        self.assertEqual(self.exclude.read_bytes(), replacement)
+        project_update._switch_git_exclusions(self.project, payload, b"journal")
+        (linked / "generated").write_text("owner data", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "worktrees changed"):
+            project_update._switch_git_exclusions(self.project, payload, b"journal")
+        self.assertEqual(self.exclude.read_bytes(), replacement)
+
+    def test_shared_exclusion_blocks_changed_rules_and_membership_before_publication(self) -> None:
+        (self.project / "fixture").write_bytes(b"worktree")
+        self.commit()
+        linked = self.base / "linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        original = self.exclude.read_bytes()
+        plan = project_git.project_git_plan(self.project, detect_environment(), ["generated"], allow_shared=True)
+        replacement = original + b"# AI Agent Fabric project installation\n/generated\n"
+        journal = self.project / project_update.UPDATE_JOURNAL
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"journal")
+        payload = {"plan": {"git": plan}, "git": {"old": base64.b64encode(original).decode(),
+                   "new": base64.b64encode(replacement).decode()}}
+        ignore = linked / ".gitignore"
+        ignore.write_bytes(b"/other\n")
+        with self.assertRaisesRegex(ValueError, "worktrees changed"):
+            project_update._switch_git_exclusions(self.project, payload, b"journal")
+        self.assertEqual(self.exclude.read_bytes(), original)
+        ignore.unlink()
+        self.git("worktree", "add", "--detach", str(self.base / "extra"), "HEAD")
+        with self.assertRaisesRegex(ValueError, "worktrees changed"):
+            project_update._switch_git_exclusions(self.project, payload, b"journal")
+        self.assertEqual(self.exclude.read_bytes(), original)
 
     def test_submodule_uses_its_own_git_metadata(self) -> None:
         (self.project / "fixture").write_bytes(b"submodule")
