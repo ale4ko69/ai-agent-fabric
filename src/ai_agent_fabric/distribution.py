@@ -51,6 +51,7 @@ RELEASE_ASSETS = (
     "CHANGELOG.md",
     "pyproject.toml",
     "release-source.json",
+    "command-center/dist",
     "src",
     "core",
     "schemas",
