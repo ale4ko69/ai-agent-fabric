@@ -1,0 +1,22 @@
+{
+  "name": "agent-fabric-command-center",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {"build": "vite build && node scripts/licenses.cjs"},
+  "dependencies": {
+    "@heroui/react": "2.8.5",
+    "framer-motion": "12.23.24",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "4.7.0",
+    "autoprefixer": "10.4.21",
+    "postcss": "8.5.6",
+    "tailwindcss": "3.4.17",
+    "vite": "6.4.1"
+  },
+  "overrides": {"motion-dom": "12.23.23", "motion-utils": "12.23.6"},
+  "engines": {"node": ">=20 <25"}
+}

@@ -1,5 +1,25 @@
 # CLI operations
 
+### Local Command Center
+
+Run `ai-agent-fabric project command-center <project>` with the selected Fabric
+installation, or `python -I -S -B .agent-fabric/runtime/bin/ai-agent-fabric.py project command-center .`
+from a project-only binding whose pinned release includes the Command Center.
+The foreground process opens the browser and stops with Ctrl+C. It serves a
+read-only project-data snapshot for one bound project on an ephemeral IPv4
+loopback port. It has no project switching, arbitrary file access or writes.
+Unsupported data remains labelled; capture time does not establish freshness or
+live activity. Preferences are kept by the browser for that origin, which may
+change on restart. The session capability and browser are not a defense against
+local users, processes, or browser extensions able to inspect that session.
+
+Release authors build the bundled assets from `command-center/` with Node 24,
+`npm ci`, and `npm run build`, and include `command-center/dist` in the reviewed
+release source. Normal and project-only release manifests hash these files.
+Neither Node nor a CDN is required at runtime. Missing assets cause the command
+to fail; use the established release upgrade and rollback procedures rather than
+modifying an installed release in place.
+
 ### Project data snapshot
 
 `project data <project> --json` returns the version-1 project data snapshot from

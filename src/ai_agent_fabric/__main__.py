@@ -471,6 +471,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_data_command.add_argument("target", type=Path)
     project_data_command.add_argument("--home", type=Path, default=default_fabric_home())
     project_data_command.add_argument("--json", action="store_true")
+    project_center = project_sub.add_parser("command-center", help="Open the local read-only Command Center")
+    project_center.add_argument("target", type=Path)
+    project_center.add_argument("--home", type=Path, default=default_fabric_home())
     project_command_preview = project_sub.add_parser("command-preview", help="Resolve one declared project command after host capability checks")
     project_command_preview.add_argument("target", type=Path)
     project_command_preview.add_argument("name")
@@ -961,6 +964,12 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         from .project_data import project_data
         report = project_data(args.target, args.home)
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else report)
+    elif args.command == "project" and args.project_command == "command-center":
+        from .command_center import serve
+        try:
+            serve(args.target, args.home)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"{error}\n")
     elif args.command == "project" and args.project_command == "command-preview":
         require_bound_project(args.target, args.home)
         command = resolve_project_command(load_project_profile(args.target), args.name)

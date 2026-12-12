@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "assets": [
-    ".codex-plugin", "hooks", "README.md", "CHANGELOG.md", "pyproject.toml", "release-source.json",
+    ".codex-plugin", "hooks", "README.md", "CHANGELOG.md", "pyproject.toml", "release-source.json", "command-center/dist",
     "src", "core", "schemas", "scripts", "skills", "docs/agents",
     "docs/architecture.md", "docs/agent-clients.md", "docs/client-adapter-evidence.md",
     "docs/cli.md", "docs/delegation.md", "docs/execution-policy.md", "docs/gates.md",
