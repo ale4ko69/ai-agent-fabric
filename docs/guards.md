@@ -61,6 +61,40 @@ pinned by the project. The recorder cannot supply its own taxonomy or retry poli
 When `harness checkpoint` fails, it automatically records the pinned `checkpoint`
 Guard using its required session, failure id, and pre-written evidence artifact.
 
+## Recording a successful retry
+
+Once the retry actually succeeds, the claimed Socrates chat records fresh local
+success evidence and the exact latest failure and incident identity:
+
+```bash
+ai-agent-fabric socrates guard-retry-success /path/to/project \
+  --session <task-id> --thread-id <claimed-thread-id> \
+  --idempotency-key <success-id> --guard command --incident-id <incident-id> \
+  --failure-key <latest-failure-id> \
+  --artifact docs/specs/active/<task-id>/evidence/retry-success.md --json
+```
+
+A transaction records the evidence path and SHA-256 as a durable completion
+record and removes only that retrying incident lock. It preserves failures and
+outcomes. Repeating the exact request is harmless, even after a newer incident
+starts; changing any field or evidence bytes under the same key is rejected.
+Completed and terminal incident identifiers cannot be reused. Historical retrying
+locks require an individually evidenced successful retry and their latest failure;
+terminal, ambiguous, and mismatched incidents are rejected. This records an
+attestation, not independent proof that a command succeeded.
+
+Memory schema 15 migrates the active incident table transactionally and retains a
+compatibility view under its old name. Existing pinned readers and writers require
+the old name to be a table and therefore fail closed; the old initializer cannot
+create its required index on that view. They cannot safely operate on upgraded
+memory. A version-aware updater also rejects a newer database. Preserve a verified
+offline backup before adoption: no in-place rollback to an older writer is supported
+after migration, and restoring an older backup would discard all subsequent work.
+A source checkout or fixture is not proof that a running pinned project was recovered.
+Stop the project and use its separately authorized preview and offline update before
+invoking the new command. The compatibility barrier is not protection from a process
+that directly alters SQLite schema or replaces the database.
+
 ## Owner-authorized recovery
 
 After the documented cause of a `block` or `escalate` outcome is addressed, the

@@ -4,6 +4,15 @@ Entries summarize changes in the repository by the version declared in
 `pyproject.toml`. A source entry records code history. Use
 `project context <project> --json` to check the version a particular project runs.
 
+## 0.1.35 source
+
+- Added a read-only observation view for multiple Fabric tasks and their
+  Socrates chat bindings and workflow states.
+- Documented Root responsibility for monitoring task chats and tracking
+  decision delivery and acknowledgment, including client limitations.
+- Added an evidenced successful Guard retry transition and schema migration
+  that prevents older runtimes from writing upgraded memory.
+
 ## 0.1.34 source
 
 - Added role-specific project overlay instructions while preserving common

@@ -64,7 +64,7 @@ class AdapterReceiptPreservationTest(unittest.TestCase):
             self.assertTrue((project / project_update.UPDATE_JOURNAL).is_file())
             self.assertFalse((project / project_update.UPDATE_COMMITTED).exists())
             with closing(sqlite3.connect(database)) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             pending = project_update.project_recovery_preview(project, phases.SOURCE)
             with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
                 with self.assertRaisesRegex(ValueError, "pre-update state"):
@@ -151,7 +151,7 @@ class AdapterReceiptPreservationTest(unittest.TestCase):
             self.assertEqual(result["status"], "repaired")
             self.assertFalse((project / project_update.UPDATE_JOURNAL).exists())
             self.assertFalse((project / project_update.UPDATE_CLEAN).exists())
-            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.34")
+            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.35")
             for name, content in files_before.items():
                 self.assertEqual((project / name).read_bytes(), content, name)
             current = existing_table_rows(database, {name: columns for name, (columns, _) in memory_before.items()})
