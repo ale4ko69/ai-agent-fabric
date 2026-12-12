@@ -368,6 +368,11 @@ research, plan, Kepler verdict, task list, evidence, and session state. Small bu
 a lighter package. A completed step identifies evidence; a skipped step identifies its
 reason. A task package is the durable, reviewable source of scope.
 
+Historical self-hosted task packages in new clones are partial because their research
+documents are excluded from the current repository tree. Local copies exist only in
+the original working copy where they were preserved. Restoring those older packages
+or verifying their recorded hashes is therefore not guaranteed in a clean clone.
+
 ### Project-local memory
 
 Each bound project stores its episodic state in `.agent-fabric/memory.db`. It contains
@@ -530,7 +535,7 @@ See [Guards](docs/guards.md).
 
 ## Current status
 
-This source tree declares version 0.1.36; a bound project may use a different pinned
+This source tree declares version 0.1.37; a bound project may use a different pinned
 release. Run `project context <project> --json` to inspect its version.
 
 The core adaptation and Windows/Git-Bash validation are recorded in this repository.

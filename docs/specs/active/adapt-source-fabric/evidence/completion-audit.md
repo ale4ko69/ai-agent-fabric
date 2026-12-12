@@ -15,7 +15,7 @@ not a substitution for future native Linux or WSL release claims.
 | Codex, Copilot, Claude manifests; no speculative ChatGPT adapter | `adapter_manifest`, `client-adapter-manifest.schema.json`, and `agent-clients.md` | implemented; ChatGPT remains deliberately absent pending a concrete runtime |
 | Loading semantics and reversible delivery lifecycle | `client-adapter-evidence.md`, generated bootstrap manifests, ownership records, previews, update, rollback, uninstall | implemented; current Windows client preflights and isolated lifecycle recorded |
 | Explicit reversible symlink option with project isolation | manifest delivery options, `enable_client`, ownership backups, project-state link rejection, and the UAC lifecycle in `windows-validation.md` | implemented and Windows-validated: preview notice, verified native-link target, ownership record, wrapper-to-link rollback, and uninstall all completed in isolated directories |
-| Complete source disposition | `individual-disposition-register.md` maps 112 reviewed non-generated mechanisms to one explicit outcome | completed without copying source values or workspace bindings |
+| Complete source disposition | 112 reviewed non-generated mechanisms were classified by outcome | completed without copying source values or workspace bindings |
 | Migration register and Kepler decisions preserved | `migration-register.md`, active task package, and `kepler.md` | preserved and used as the approved transfer boundary |
 | No verification before separate final-validation decision | session history and `windows-validation.md`: execution began only after owner opened the gate on 2026-10-10 | satisfied |
 

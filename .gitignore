@@ -19,3 +19,8 @@ build/
 /.agent-fabric/fabric-binding.json
 /.agent-fabric/profile.json
 /.agent-fabric/project-overlay.md
+
+# Project research remains local.
+/research/
+/docs/specs/**/research.md
+/docs/specs/**/evidence/discovery.md

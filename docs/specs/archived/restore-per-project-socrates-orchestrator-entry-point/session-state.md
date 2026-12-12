@@ -21,4 +21,4 @@ Status: COMPLETE — installed release/binding restore verification complete.
 
 - Final Kepler PASS: `kepler.md`.
 - Full validation: 32 passed, 1 expected Windows symlink-permission skip.
-- Independent source-to-target audit: `evidence/source-transfer-audit.md`.
+- An independent source-to-target audit was performed.
