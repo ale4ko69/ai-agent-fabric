@@ -160,10 +160,8 @@ tracker, workspace, calendar, and branch rules are excluded from the core.
 ## Environment-binding audit
 
 The source workflow has a large number of environment-bound references. They are
-enumerated and reviewed one by one in the task evidence file
-`docs/specs/active/adapt-source-fabric/evidence/environment-binding-audit.md` before
-source commands are adapted. The register records the decision rather than reproducing
-sensitive or non-portable values.
+reviewed individually before source commands are adapted. The register records the
+decision rather than reproducing sensitive or non-portable values.
 
 | Audit batch | Detection method | Required disposition |
 |---|---|---|

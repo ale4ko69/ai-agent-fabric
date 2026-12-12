@@ -4,6 +4,13 @@ Entries summarize changes in the repository by the version declared in
 `pyproject.toml`. A source entry records code history. Use
 `project context <project> --json` to check the version a particular project runs.
 
+## 0.1.37 source
+
+- Added explicit task snapshot export and coordinated project update previews,
+  including shared Git exclusion safeguards. Updates require an operator-managed
+  offline window; automatic control of all clients is not provided.
+- Kept research documents local for future releases. Earlier Git history remains public.
+
 ## 0.1.36 source
 
 - Added an evidenced Guard retry abandonment path that preserves incident
