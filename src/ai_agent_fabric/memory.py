@@ -15,7 +15,7 @@ from .task_specs import new_product_context, new_product_mvp_preview, package_pa
 
 SECRET_FIELD_MARKERS = {"token", "password", "secret", "apikey", "authorization", "credential", "privatekey"}
 CANONICAL_AGENTS = {"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance"}
-MEMORY_SCHEMA_VERSION = 14
+MEMORY_SCHEMA_VERSION = 15
 SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 SAFE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 SECRET_VALUE_PATTERNS = (
@@ -80,14 +80,14 @@ CREATE TABLE IF NOT EXISTS guard_failures (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS guard_failures_session_guard ON guard_failures(session_id, guard, taxonomy, incident_id, id);
-CREATE TABLE IF NOT EXISTS guard_incidents (
+CREATE TABLE IF NOT EXISTS guard_incidents_v15 (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   guard TEXT NOT NULL,
   incident_id TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN ('retrying', 'blocked', 'escalated')),
   PRIMARY KEY(session_id, guard, incident_id)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS guard_incidents_active ON guard_incidents(session_id, guard) WHERE status='retrying';
+CREATE UNIQUE INDEX IF NOT EXISTS guard_incidents_v15_active ON guard_incidents_v15(session_id, guard) WHERE status='retrying';
 CREATE TABLE IF NOT EXISTS guard_outcomes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   idempotency_key TEXT NOT NULL UNIQUE,
@@ -176,6 +176,8 @@ def migrate_connection(connection: sqlite3.Connection, *, migration_timestamp: s
     The caller owns commit and rollback.
     """
     prior_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if prior_version > MEMORY_SCHEMA_VERSION:
+        raise ValueError("Project memory is newer than this runtime; downgrade is unsupported")
     statement = ""
     for line in SCHEMA.splitlines(keepends=True):
         statement += line
@@ -184,6 +186,16 @@ def migrate_connection(connection: sqlite3.Connection, *, migration_timestamp: s
             statement = ""
     if statement.strip():
         raise ValueError("Incomplete memory schema statement")
+    if prior_version < 15 and connection.execute("SELECT 1 FROM records WHERE kind='guard-retry-succeeded' LIMIT 1").fetchone():
+        raise ValueError("Legacy memory contains an untrusted reserved Guard success record")
+    legacy_incidents = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()
+    if legacy_incidents is not None and legacy_incidents["type"] == "table":
+        connection.execute("INSERT INTO guard_incidents_v15 SELECT session_id, guard, incident_id, status FROM guard_incidents")
+        connection.execute("DROP TABLE guard_incidents")
+    # A view intentionally prevents legacy runtimes from silently recreating the
+    # old table: their schema check requires a table and their initializer cannot
+    # create its legacy index on a view.  Preserve it throughout later migrations.
+    connection.execute("CREATE VIEW IF NOT EXISTS guard_incidents AS SELECT session_id, guard, incident_id, status FROM guard_incidents_v15")
     columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
     if "request_id" not in columns:
         connection.execute("ALTER TABLE result_outbox ADD COLUMN request_id TEXT")
@@ -233,8 +245,11 @@ def migrate_connection(connection: sqlite3.Connection, *, migration_timestamp: s
 def initialize(project_root: Path) -> Path:
     connection = connect(project_root)
     try:
-        migrate_connection(connection)
-        connection.commit()
+        with connection:
+            # SQLite does not implicitly begin a transaction for DDL; acquire one
+            # before any migration statement so failure restores the old schema.
+            connection.execute("BEGIN IMMEDIATE")
+            migrate_connection(connection)
     finally:
         connection.close()
     return database_path(project_root)
@@ -315,8 +330,14 @@ def quarantined_results(project_root: Path) -> list[dict[str, Any]]:
 
 
 def _require_current_schema_connection(connection: sqlite3.Connection) -> None:
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if version != MEMORY_SCHEMA_VERSION:
+        raise ValueError("Project memory schema version differs from this runtime; use the supported offline update")
+    legacy = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()
+    if legacy is None or legacy["type"] != "view":
+        raise ValueError("Guard compatibility barrier is missing; manual recovery required")
     tables = {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    required_tables = {"sessions", "records", "delegation_requests", "result_outbox", "guard_failures", "guard_incidents", "guard_outcomes", "task_lifecycles", "task_steps", "guard_trace_outbox", "socrates_chats",
+    required_tables = {"sessions", "records", "delegation_requests", "result_outbox", "guard_failures", "guard_incidents_v15", "guard_outcomes", "task_lifecycles", "task_steps", "guard_trace_outbox", "socrates_chats",
                        "project_journal", "journal_output_baselines", "journal_contribution_proofs"}
     if not required_tables.issubset(tables):
         raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
@@ -731,6 +752,8 @@ def record(project_root: Path, session_id: str, kind: str, actor: str, summary: 
         raise ValueError("only the orchestrator may persist records with safe identifiers, summary, and object evidence")
     if kind == "new-product-mvp-approved":
         raise ValueError("MVP owner approval must use the claimed Socrates attestation operation")
+    if kind == "guard-retry-succeeded":
+        raise ValueError("Guard retry success must use its claimed Socrates transition")
     _reject_secret_fields({"summary": summary, "evidence": evidence})
     connection = connect(project_root, create=False)
     try:
@@ -1042,6 +1065,27 @@ def _continuation_from_lifecycle(lifecycle: dict[str, Any], project_root: Path |
     return {"kind": "resume", "step_id": str(next_action)}
 
 
+def _guard_retry_success_records(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Reject malformed reserved records instead of guessing recovery authority."""
+    expected = {"session_id", "thread_id", "idempotency_key", "guard", "incident_id", "failure_key", "evidence_artifact", "evidence_sha256"}
+    result = []
+    for row in connection.execute("SELECT session_id, evidence_json FROM records WHERE kind='guard-retry-succeeded'"):
+        try:
+            value = json.loads(row["evidence_json"])
+            valid = (isinstance(value, dict) and set(value) == expected
+                     and all(_safe_identifier(value[name]) for name in ("session_id", "thread_id", "idempotency_key", "guard", "incident_id", "failure_key"))
+                     and _safe_path_reference(value["evidence_artifact"])
+                     and isinstance(value["evidence_sha256"], str)
+                     and re.fullmatch(r"[0-9a-f]{64}", value["evidence_sha256"]) is not None
+                     and value["session_id"] == row["session_id"])
+        except (TypeError, ValueError, KeyError):
+            valid = False
+        if not valid:
+            raise ValueError("Malformed Guard retry success record; manual recovery required")
+        result.append(value)
+    return result
+
+
 def _persist_guard_failure(
     project_root: Path,
     session_id: str,
@@ -1076,6 +1120,8 @@ def _persist_guard_failure(
                 (idempotency_key,),
             ).fetchone()
             if existing is not None:
+                if (existing["session_id"], existing["incident_id"], existing["taxonomy"], existing["guard"], existing["evidence_artifact"], existing["policy"]) != (session_id, incident_id, taxonomy, guard, evidence_artifact, policy):
+                    raise ValueError("Guard failure idempotency key conflicts with an existing record")
                 action = _derive_task_action(connection, session_id, project_root=root)
                 connection.execute(
                     "UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?",
@@ -1085,8 +1131,18 @@ def _persist_guard_failure(
             session = connection.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone()
             if session is None:
                 raise KeyError(session_id)
+            # Completed incidents remain reserved even after their active lock is removed.
+            for completed in _guard_retry_success_records(connection):
+                if (completed["session_id"], completed["guard"], completed["incident_id"]) == (session_id, guard, incident_id):
+                    raise ValueError("a completed Guard incident id cannot be reused")
+            previous_incident = connection.execute(
+                "SELECT status FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=?",
+                (session_id, guard, incident_id),
+            ).fetchone()
+            if previous_incident is not None and previous_incident["status"] != "retrying":
+                raise ValueError("a terminal Guard incident id cannot be reused")
             active_incident = connection.execute(
-                "SELECT incident_id FROM guard_incidents WHERE session_id=? AND guard=? AND status='retrying'",
+                "SELECT incident_id FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND status='retrying'",
                 (session_id, guard),
             ).fetchone()
             if active_incident is not None and active_incident["incident_id"] != incident_id:
@@ -1110,7 +1166,7 @@ def _persist_guard_failure(
                 (outcome_key, idempotency_key, session_id, guard, outcome, attempt, evidence_artifact),
             )
             connection.execute(
-                "INSERT INTO guard_incidents(session_id, guard, incident_id, status) VALUES (?, ?, ?, ?) "
+                "INSERT INTO guard_incidents_v15(session_id, guard, incident_id, status) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(session_id, guard, incident_id) DO UPDATE SET status=excluded.status",
                 (session_id, guard, incident_id, status),
             )
@@ -1139,6 +1195,75 @@ def _persist_guard_failure(
                 (idempotency_key,),
             ).fetchone()
         return {"created": True, "failure": _guard_failure_payload(row), **action}
+    finally:
+        connection.close()
+
+
+def record_guard_retry_success(
+    project_root: Path, session_id: str, thread_id: str, idempotency_key: str,
+    guard: str, incident_id: str, failure_key: str, evidence_artifact: str,
+) -> dict[str, Any]:
+    """Record one evidenced successful retry and release only its exact lock.
+
+    The record is a durable tombstone in the existing records table. Old runtimes
+    cannot enforce that tombstone and must not write a recovered database.
+    """
+    if not all(_safe_identifier(value) for value in (session_id, thread_id, idempotency_key, guard, incident_id, failure_key)):
+        raise ValueError("Guard retry success identity is invalid")
+    if not _safe_path_reference(evidence_artifact):
+        raise ValueError("Guard retry success evidence is invalid")
+    root = project_root.resolve()
+    artifact = (root / evidence_artifact).resolve()
+    if not artifact.is_file() or root not in artifact.parents:
+        raise ValueError("Guard retry success evidence must exist below the project root")
+    evidence = {"session_id": session_id, "thread_id": thread_id, "idempotency_key": idempotency_key,
+                "guard": guard, "incident_id": incident_id, "failure_key": failure_key,
+                "evidence_artifact": evidence_artifact, "evidence_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            chat = connection.execute("SELECT thread_id, status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+            if chat is None or chat["status"] != "claimed" or chat["thread_id"] != thread_id:
+                raise PermissionError("Guard retry success requires the claimed Socrates chat")
+            for previous in _guard_retry_success_records(connection):
+                if previous["idempotency_key"] == idempotency_key:
+                    if previous != evidence:
+                        raise ValueError("Guard retry success idempotency key conflicts with an existing record")
+                    return {"created": False, **previous}
+                if (previous["session_id"], previous["guard"], previous["incident_id"]) == (session_id, guard, incident_id):
+                    raise ValueError("Guard retry incident is already completed")
+            incident = connection.execute(
+                "SELECT status FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=?",
+                (session_id, guard, incident_id),
+            ).fetchone()
+            if incident is None or incident["status"] != "retrying":
+                raise ValueError("Guard incident is not the active retrying incident")
+            history = connection.execute(
+                "SELECT failure.idempotency_key, failure.status, failure.taxonomy, failure.policy, failure.evidence_artifact, outcome.outcome "
+                "FROM guard_failures AS failure LEFT JOIN guard_outcomes AS outcome ON outcome.failure_key=failure.idempotency_key "
+                "WHERE failure.session_id=? AND failure.guard=? AND failure.incident_id=? ORDER BY failure.id",
+                (session_id, guard, incident_id),
+            ).fetchall()
+            if (not history or history[-1]["idempotency_key"] != failure_key
+                    or any(row["status"] != "retrying" or row["outcome"] != "retry" for row in history)
+                    or len({(row["taxonomy"], row["policy"]) for row in history}) != 1):
+                raise ValueError("Guard retry success requires an unambiguous latest retry failure")
+            if evidence_artifact in {row["evidence_artifact"] for row in history}:
+                raise ValueError("Guard retry success requires a fresh evidence artifact")
+            connection.execute(
+                "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, 'guard-retry-succeeded', 'orchestrator', 'guard-retry-succeeded', ?)",
+                (session_id, json.dumps(evidence, ensure_ascii=False, sort_keys=True)),
+            )
+            removed = connection.execute(
+                "DELETE FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=? AND status='retrying'",
+                (session_id, guard, incident_id),
+            )
+            if removed.rowcount != 1:
+                raise ValueError("Guard retry lock changed before completion")
+            connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+        return {"created": True, **evidence}
     finally:
         connection.close()
 

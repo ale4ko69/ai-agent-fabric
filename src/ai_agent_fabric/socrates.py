@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .guards import guard_definition
-from .memory import _persist_guard_failure, advance_task_step, resolve_guard_failure, restore
+from .memory import _persist_guard_failure, advance_task_step, record_guard_retry_success, resolve_guard_failure, restore
 
 
 def record_guard_failure(

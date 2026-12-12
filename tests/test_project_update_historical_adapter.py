@@ -68,7 +68,7 @@ class HistoricalAdapterUpdateTest(unittest.TestCase):
                 result = project_update.update_project_only(project, phases.SOURCE,
                     expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
             self.assertEqual(result["status"], "updated")
-            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.34")
+            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.35")
             self.assertEqual(codex_project.codex_project_status(project)["file_installation"], "installed")
             for name, data in files_before.items():
                 self.assertEqual((project / name).read_bytes(), data, name)
