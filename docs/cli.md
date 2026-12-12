@@ -30,20 +30,45 @@ The schema specifies the field whitelist and source-specific status and reason
 codes. A snapshot is recorded state, not proof of current agent activity; capture
 times are not source freshness or cross-source atomicity guarantees.
 
-The first implementation exposes validated project metadata, active task metadata,
-the selected release's role catalog and a Harness signal-window summary. Lifecycle,
-guards and health return `unsupported` until a portable no-write memory reader can
-guarantee that SQLite and WAL sidecars are not created or modified. Unknown data
-is never substituted with an empty list. Raw prompts, chat identities, arbitrary
-paths, signal content and unrestricted artifacts are excluded.
+The snapshot exposes validated project metadata, active task metadata, the
+selected release's role catalog and a Harness signal-window summary. On supported
+Windows NTFS projects it can also read a prior explicit lifecycle and Guard export;
+it never opens SQLite or produces that export. Health remains unsupported.
+Unknown data is never substituted with an empty list. Raw prompts, chat identities,
+arbitrary paths, signal content and unrestricted artifacts are excluded.
 
 The `project` group comes from the validated profile and binding; `tasks` from
 active task metadata; `roles` from the pinned release's agent profiles; and
 `harness` from the project-local retrospective signal window. Each group carries
 its own observation time and error status. The schema also reserves the approved
-shapes for `lifecycle`, `guards`, and `health` without claiming those sources are
-available on this implementation. A missing Harness signal log is unavailable;
+shapes for `lifecycle`, `guards`, and `health`. A missing task export or Harness
+signal log is unavailable;
 an existing empty log represents an empty recorded window.
+
+### Explicit task export
+
+Run `project export-tasks <project> --json` using the project's selected pinned
+runtime. This explicit operation writes `.agent-fabric/task-export/` and requires
+that directory to be Git-ignored and untracked. It fails closed when that condition,
+the private ACL, local NTFS, binding identity or supported source schema cannot be
+verified. The store serializes cooperating exporters and publishes a bounded,
+atomic replacement. Its random binding ID is a local consistency check; copying a
+project copies the ID and does not authenticate the clone.
+
+The operation reads SQLite in one deferred transaction. Its 1-second busy timeout
+and 2-second progress cancellation target are best effort and do not bound stalled
+I/O. A rollback-mode read can delay a writer's commit; WAL reading can interact with
+shared-memory and sidecar files and can delay checkpointing. Task packages and the
+database are observed separately, not as one atomic state. Export timestamps are
+collection observations, not times when a task or Guard last changed. Command Center
+refresh rereads an existing export; it does not run this command. Less than 24 hours
+is within the display policy; 24 hours or older is stale, while a future timestamp or
+invalid clock has unknown freshness. None of these states proves live activity.
+The version-1 API reports an accessible stale export as `available`, with its
+`observed_at` set to collection completion; consumers must calculate freshness from
+that time, not interpret `available` as fresh. The Git exclusion is checked for
+the exact temporary filename before it is created, but external changes to Git
+configuration after the check are not synchronized with the exporter.
 
 Use the installed `ai-agent-fabric` launcher for a user-level binding. Replace
 `ai-agent-fabric` in task examples with
