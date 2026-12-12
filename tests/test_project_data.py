@@ -51,8 +51,9 @@ class ProjectDataTest(unittest.TestCase):
                 self.assertIsNone(source["data"])
         self.assertEqual(result["sources"]["tasks"]["data"], [{"id": "first-task", "title": "First task", "work_class": "planned"}])
         self.assertEqual(result["sources"]["harness"]["data"]["snapshot_sha256"], hashlib.sha256(b"").hexdigest())
-        for name in ("lifecycle", "guards", "health"):
-            self.assertEqual(result["sources"][name]["status"], "unsupported")
+        self.assertEqual(result["sources"]["health"]["status"], "unsupported")
+        for name in ("lifecycle", "guards"):
+            self.assertEqual(result["sources"][name]["status"], "unavailable" if os.name == "nt" else "unsupported")
 
     def test_isolation_and_no_writes(self):
         a, b = self.install("a"), self.install("b")

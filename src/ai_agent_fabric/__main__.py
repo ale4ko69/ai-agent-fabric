@@ -471,6 +471,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_data_command.add_argument("target", type=Path)
     project_data_command.add_argument("--home", type=Path, default=default_fabric_home())
     project_data_command.add_argument("--json", action="store_true")
+    project_task_export = project_sub.add_parser("export-tasks", help="Explicitly collect a project-local task snapshot; may briefly delay SQLite writers")
+    project_task_export.add_argument("target", type=Path)
+    project_task_export.add_argument("--home", type=Path, default=default_fabric_home())
+    project_task_export.add_argument("--json", action="store_true")
     project_center = project_sub.add_parser("command-center", help="Open the local read-only Command Center")
     project_center.add_argument("target", type=Path)
     project_center.add_argument("--home", type=Path, default=default_fabric_home())
@@ -963,6 +967,18 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     elif args.command == "project" and args.project_command == "data":
         from .project_data import project_data
         report = project_data(args.target, args.home)
+        print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else report)
+    elif args.command == "project" and args.project_command == "export-tasks":
+        from .project_task_export import export_project
+        try:
+            report = export_project(args.target, args.home)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            safe = {'task export state must be excluded from Git before exporting',
+                    'task export state must not be Git tracked',
+                    'export must run from the project pinned runtime'}
+            detail = ('replacement may be visible but durability is uncertain' if 'durability uncertain' in str(error)
+                      else str(error) if str(error) in safe else type(error).__name__)
+            parser.exit(1, f"Task export failed: {detail}\n")
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else report)
     elif args.command == "project" and args.project_command == "command-center":
         from .command_center import serve

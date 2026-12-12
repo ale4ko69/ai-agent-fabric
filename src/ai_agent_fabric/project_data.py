@@ -108,8 +108,8 @@ def _roles(path: Path) -> list[dict[str, Any]]:
 def project_data(project_root: Path, fabric_home: Path | None = None) -> dict[str, Any]:
     """Return schema-v1 data with no writes or implicit repair.
 
-    Memory sources deliberately remain unsupported: SQLite mode=ro alone does
-    not establish that WAL sidecars cannot be created or changed on all hosts.
+    Lifecycle and Guard records are read only from a prior explicit export;
+    refresh never opens SQLite or creates export state.
     """
     root = project_root.resolve()
     output: dict[str, Any] = {"schema_version": 1, "captured_at": _timestamp(), "sources": {}}
@@ -153,6 +153,30 @@ def project_data(project_root: Path, fabric_home: Path | None = None) -> dict[st
 
     for name in ("lifecycle", "guards", "health"):
         sources[name] = _source("unsupported", reason="safe_memory_read_unavailable")
+
+    if os.name == 'nt' and sources['tasks']['status'] == 'available':
+        try:
+            from .task_export_adapter import parse_export
+            from .windows_export_store import project_state_handle, read_store
+            with project_state_handle(root) as state:
+                stored = read_store(state)
+            if stored is None:
+                for name in ('lifecycle', 'guards'):
+                    sources[name] = _source('unavailable', reason='export_missing')
+            else:
+                binding, raw = stored
+                exported = parse_export(raw, binding, datetime.now(timezone.utc))
+                for name in ('lifecycle', 'guards'):
+                    sources[name] = _source('available', exported[name])
+                    sources[name]['observed_at'] = exported['collection_completed_at']
+        except ValueError as error:
+            unsupported = str(error).startswith('unsupported')
+            for name in ('lifecycle', 'guards'):
+                sources[name] = _source('unsupported' if unsupported else 'error',
+                                        reason='export_platform_unsupported' if unsupported else 'export_invalid')
+        except (OSError, TypeError, UnicodeError):
+            for name in ('lifecycle', 'guards'):
+                sources[name] = _source('error', reason='export_unavailable')
 
     try:
         # The helper only reads project-local validated state and signal files.
