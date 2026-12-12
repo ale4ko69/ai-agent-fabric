@@ -1,0 +1,1480 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+from .identifiers import is_safe_identifier
+
+from .project_state import state_path
+from .release_journal import capture_completion, output_baseline, verify_outputs
+from .task_specs import new_product_context, new_product_mvp_preview, package_path, workflow_steps, delegation_preview, implementation_readiness
+
+
+SECRET_FIELD_MARKERS = {"token", "password", "secret", "apikey", "authorization", "credential", "privatekey"}
+CANONICAL_AGENTS = {"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance"}
+MEMORY_SCHEMA_VERSION = 15
+SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
+SAFE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
+SECRET_VALUE_PATTERNS = (
+    re.compile(r"(?:^|[^a-z0-9])(sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|xox[baprs]-[a-z0-9-]{10,}|akia[0-9a-z]{16})(?:$|[^a-z0-9])", re.IGNORECASE),
+    re.compile(r"eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}", re.IGNORECASE),
+    re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----", re.IGNORECASE),
+    re.compile(r"\bbearer\s+[a-z0-9._~+/-]{12,}", re.IGNORECASE),
+)
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS records_session_kind ON records(session_id, kind);
+CREATE TABLE IF NOT EXISTS delegation_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  agent TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'dispatched')),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  dispatched_at TEXT
+);
+CREATE INDEX IF NOT EXISTS delegation_requests_session_status ON delegation_requests(session_id, status);
+CREATE TABLE IF NOT EXISTS result_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  request_id TEXT NOT NULL UNIQUE REFERENCES delegation_requests(idempotency_key),
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  agent TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'acknowledged')),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  acknowledged_at TEXT
+);
+CREATE INDEX IF NOT EXISTS result_outbox_session_status ON result_outbox(session_id, status);
+CREATE TABLE IF NOT EXISTS guard_failures (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  incident_id TEXT NOT NULL,
+  taxonomy TEXT NOT NULL,
+  guard TEXT NOT NULL,
+  evidence_artifact TEXT NOT NULL,
+  policy TEXT NOT NULL CHECK(policy IN ('block', 'retry-then-escalate')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'retrying', 'blocked', 'escalated')),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS guard_failures_session_guard ON guard_failures(session_id, guard, taxonomy, incident_id, id);
+CREATE TABLE IF NOT EXISTS guard_incidents_v15 (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  guard TEXT NOT NULL,
+  incident_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('retrying', 'blocked', 'escalated')),
+  PRIMARY KEY(session_id, guard, incident_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS guard_incidents_v15_active ON guard_incidents_v15(session_id, guard) WHERE status='retrying';
+CREATE TABLE IF NOT EXISTS guard_outcomes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  failure_key TEXT NOT NULL UNIQUE REFERENCES guard_failures(idempotency_key) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  guard TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK(outcome IN ('retry', 'block', 'escalate')),
+  attempt INTEGER NOT NULL CHECK(attempt >= 1),
+  evidence_artifact TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS guard_outcomes_session_guard ON guard_outcomes(session_id, guard, id);
+CREATE TABLE IF NOT EXISTS guard_resolutions (
+  failure_key TEXT PRIMARY KEY REFERENCES guard_failures(idempotency_key) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  owner_direction TEXT NOT NULL,
+  evidence_artifact TEXT NOT NULL,
+  resolved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS guard_resolutions_session ON guard_resolutions(session_id, resolved_at);
+CREATE TABLE IF NOT EXISTS task_lifecycles (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  task_package TEXT NOT NULL,
+  next_action TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('active', 'awaiting-owner-approval', 'blocked', 'escalated', 'completed')),
+  started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  resumed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS socrates_chats (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  thread_id TEXT UNIQUE,
+  status TEXT NOT NULL CHECK(status IN ('awaiting-claim', 'claimed')),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  claimed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS task_steps (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  step_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending', 'in-progress', 'done', 'skipped')),
+  closure_artifact TEXT,
+  closure_reason TEXT,
+  PRIMARY KEY(session_id, step_id)
+);
+CREATE TABLE IF NOT EXISTS project_journal (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  snapshot_json TEXT NOT NULL,
+  completed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS journal_output_baselines (
+  request_id TEXT PRIMARY KEY REFERENCES delegation_requests(idempotency_key) ON DELETE CASCADE,
+  baseline_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS journal_contribution_proofs (
+  result_id TEXT PRIMARY KEY REFERENCES result_outbox(idempotency_key) ON DELETE CASCADE,
+  evidence_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS guard_trace_outbox (
+  failure_key TEXT PRIMARY KEY REFERENCES guard_failures(idempotency_key) ON DELETE CASCADE,
+  event_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'delivered')),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  delivered_at TEXT
+);
+"""
+
+
+def database_path(project_root: Path) -> Path:
+    return state_path(project_root, "memory.db")
+
+
+def connect(project_root: Path, *, create: bool = True) -> sqlite3.Connection:
+    path = state_path(project_root, "memory.db", create_parents=create)
+    if not create and not path.is_file():
+        raise FileNotFoundError(f"Project memory database does not exist: {path}")
+    connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def migrate_connection(connection: sqlite3.Connection, *, migration_timestamp: str | None = None) -> None:
+    """Apply migrations without committing the caller-owned transaction.
+
+    executescript commits before execution; complete statements are executed
+    individually so an updater can retain an exclusive database transaction.
+    The caller owns commit and rollback.
+    """
+    prior_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if prior_version > MEMORY_SCHEMA_VERSION:
+        raise ValueError("Project memory is newer than this runtime; downgrade is unsupported")
+    statement = ""
+    for line in SCHEMA.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            connection.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise ValueError("Incomplete memory schema statement")
+    if prior_version < 15 and connection.execute("SELECT 1 FROM records WHERE kind='guard-retry-succeeded' LIMIT 1").fetchone():
+        raise ValueError("Legacy memory contains an untrusted reserved Guard success record")
+    legacy_incidents = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()
+    if legacy_incidents is not None and legacy_incidents["type"] == "table":
+        connection.execute("INSERT INTO guard_incidents_v15 SELECT session_id, guard, incident_id, status FROM guard_incidents")
+        connection.execute("DROP TABLE guard_incidents")
+    # A view intentionally prevents legacy runtimes from silently recreating the
+    # old table: their schema check requires a table and their initializer cannot
+    # create its legacy index on a view.  Preserve it throughout later migrations.
+    connection.execute("CREATE VIEW IF NOT EXISTS guard_incidents AS SELECT session_id, guard, incident_id, status FROM guard_incidents_v15")
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
+    if "request_id" not in columns:
+        connection.execute("ALTER TABLE result_outbox ADD COLUMN request_id TEXT")
+    guard_columns = {row["name"] for row in connection.execute("PRAGMA table_info(guard_failures)")}
+    if "incident_id" not in guard_columns:
+        connection.execute("ALTER TABLE guard_failures ADD COLUMN incident_id TEXT NOT NULL DEFAULT 'legacy-incident'")
+    step_columns = {row["name"] for row in connection.execute("PRAGMA table_info(task_steps)")}
+    if "closure_artifact" not in step_columns:
+        connection.execute("ALTER TABLE task_steps ADD COLUMN closure_artifact TEXT")
+    if "closure_reason" not in step_columns:
+        connection.execute("ALTER TABLE task_steps ADD COLUMN closure_reason TEXT")
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS legacy_result_outbox ("
+        "original_id INTEGER PRIMARY KEY, idempotency_key TEXT NOT NULL, session_id TEXT NOT NULL, "
+        "agent TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "acknowledged_at TEXT, quarantined_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO legacy_result_outbox(original_id, idempotency_key, session_id, agent, payload_json, status, created_at, acknowledged_at, quarantined_at) "
+        "SELECT id, idempotency_key, session_id, agent, payload_json, status, created_at, acknowledged_at, COALESCE(?, CURRENT_TIMESTAMP) "
+        "FROM result_outbox WHERE request_id IS NULL", (migration_timestamp,)
+    )
+    connection.execute("DELETE FROM result_outbox WHERE request_id IS NULL")
+    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS result_outbox_request_id ON result_outbox(request_id) WHERE request_id IS NOT NULL")
+    if prior_version < 10:
+        connection.execute(
+            "INSERT OR IGNORE INTO socrates_chats(session_id, status, created_at) "
+            "SELECT id, 'awaiting-claim', COALESCE(?, CURRENT_TIMESTAMP) FROM sessions WHERE status='active'",
+            (migration_timestamp,),
+        )
+        connection.execute(
+            "UPDATE sessions SET status='awaiting-socrates-chat', updated_at=COALESCE(?, CURRENT_TIMESTAMP) "
+            "WHERE status='active' AND id IN (SELECT session_id FROM socrates_chats WHERE status='awaiting-claim')",
+            (migration_timestamp,),
+        )
+        connection.execute(
+            "UPDATE task_lifecycles SET next_action='awaiting-socrates-chat' "
+            "WHERE session_id IN (SELECT session_id FROM socrates_chats WHERE status='awaiting-claim')"
+        )
+    if prior_version < 11:
+        _migrate_task_lifecycle_states(connection)
+    if prior_version < 12:
+        _add_rollout_steps(connection)
+    connection.execute(f"PRAGMA user_version={MEMORY_SCHEMA_VERSION}")
+
+
+def initialize(project_root: Path) -> Path:
+    connection = connect(project_root)
+    try:
+        with connection:
+            # SQLite does not implicitly begin a transaction for DDL; acquire one
+            # before any migration statement so failure restores the old schema.
+            connection.execute("BEGIN IMMEDIATE")
+            migrate_connection(connection)
+    finally:
+        connection.close()
+    return database_path(project_root)
+
+
+def _migrate_task_lifecycle_states(connection: sqlite3.Connection) -> None:
+    """Expand lifecycle states and resume legacy internal successors safely."""
+    connection.execute("ALTER TABLE task_lifecycles RENAME TO task_lifecycles_legacy")
+    connection.execute(
+        "CREATE TABLE task_lifecycles ("
+        "session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, "
+        "task_package TEXT NOT NULL, next_action TEXT NOT NULL, "
+        "status TEXT NOT NULL CHECK(status IN ('active', 'awaiting-owner-approval', 'blocked', 'escalated', 'completed')), "
+        "started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, resumed_at TEXT)"
+    )
+    connection.execute(
+        "INSERT INTO task_lifecycles(session_id, task_package, next_action, status, started_at, resumed_at) "
+        "SELECT session_id, task_package, next_action, status, started_at, resumed_at FROM task_lifecycles_legacy"
+    )
+    connection.execute("DROP TABLE task_lifecycles_legacy")
+    for row in connection.execute(
+        "SELECT lifecycle.session_id, chat.status AS chat_status FROM task_lifecycles AS lifecycle "
+        "LEFT JOIN socrates_chats AS chat ON chat.session_id=lifecycle.session_id"
+    ).fetchall():
+        if row["chat_status"] == "claimed":
+            action = _derive_task_action(connection, row["session_id"])
+            connection.execute(
+                "UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?",
+                (action["next_action"], action["status"], row["session_id"]),
+            )
+
+
+def _add_rollout_steps(connection: sqlite3.Connection) -> None:
+    """Require delivery for active legacy tasks without reopening completed work."""
+    connection.execute(
+        "INSERT INTO task_steps(session_id, step_id, status) "
+        "SELECT lifecycle.session_id, 'rollout', 'pending' FROM task_lifecycles AS lifecycle "
+        "WHERE lifecycle.status <> 'completed' "
+        "AND NOT EXISTS (SELECT 1 FROM task_steps AS step WHERE step.session_id=lifecycle.session_id AND step.step_id='rollout')"
+    )
+
+
+def require_current_schema(project_root: Path) -> None:
+    """Read-only guard: lifecycle operations never silently migrate a project's memory."""
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+    finally:
+        connection.close()
+
+
+def schema_version(project_root: Path) -> int:
+    """Return the declared local schema version without creating or migrating state."""
+    connection = connect(project_root, create=False)
+    try:
+        return int(connection.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        connection.close()
+
+
+def quarantined_results(project_root: Path) -> list[dict[str, Any]]:
+    """Read retained legacy specialist results that require human relinking."""
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_result_outbox'"
+        ).fetchone()
+        if exists is None:
+            return []
+        rows = connection.execute(
+            "SELECT original_id, idempotency_key, session_id, agent, status, created_at, acknowledged_at, quarantined_at "
+            "FROM legacy_result_outbox ORDER BY original_id"
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
+
+
+def _require_current_schema_connection(connection: sqlite3.Connection) -> None:
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if version != MEMORY_SCHEMA_VERSION:
+        raise ValueError("Project memory schema version differs from this runtime; use the supported offline update")
+    legacy = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()
+    if legacy is None or legacy["type"] != "view":
+        raise ValueError("Guard compatibility barrier is missing; manual recovery required")
+    tables = {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    required_tables = {"sessions", "records", "delegation_requests", "result_outbox", "guard_failures", "guard_incidents_v15", "guard_outcomes", "task_lifecycles", "task_steps", "guard_trace_outbox", "socrates_chats",
+                       "project_journal", "journal_output_baselines", "journal_contribution_proofs"}
+    if not required_tables.issubset(tables):
+        raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
+    result_columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
+    if "request_id" not in result_columns:
+        raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
+    step_columns = {row["name"] for row in connection.execute("PRAGMA table_info(task_steps)")}
+    if not {"closure_artifact", "closure_reason"}.issubset(step_columns):
+        raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
+
+
+def start_session(project_root: Path, session_id: str, title: str, actor: str = "orchestrator") -> None:
+    if actor != "orchestrator" or not _safe_identifier(session_id) or not isinstance(title, str) or not title.strip():
+        raise ValueError("only the orchestrator may start a session with a safe identifier and title")
+    _reject_secret_fields({"title": title})
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        connection.execute(
+            "INSERT INTO sessions(id, title) VALUES (?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET title=excluded.title, status='active', updated_at=CURRENT_TIMESTAMP",
+            (session_id, title),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def activate_task_lifecycle(
+    project_root: Path,
+    session_id: str,
+    title: str,
+    task_package: str,
+    step_ids: list[str],
+    mode: str,
+    start_record: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create or resume the durable task-local Socrates execution context."""
+    if mode not in {"start", "restore"} or not _safe_identifier(session_id) or not _safe_path_reference(task_package):
+        raise ValueError("task lifecycle requires a safe session and task package")
+    if not step_ids or len(step_ids) != len(set(step_ids)) or not all(_safe_identifier(step) for step in step_ids):
+        raise ValueError("task lifecycle requires unique safe workflow steps")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute(
+                "INSERT INTO sessions(id, title) VALUES (?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET title=excluded.title, status='active', updated_at=CURRENT_TIMESTAMP",
+                (session_id, title),
+            )
+            lifecycle = connection.execute("SELECT task_package FROM task_lifecycles WHERE session_id=?", (session_id,)).fetchone()
+            if lifecycle is None:
+                connection.execute(
+                    "INSERT INTO task_lifecycles(session_id, task_package, next_action, status) VALUES (?, ?, ?, 'active')",
+                    (session_id, task_package, step_ids[0]),
+                )
+                connection.executemany(
+                    "INSERT INTO task_steps(session_id, step_id, status) VALUES (?, ?, 'pending')",
+                    [(session_id, step) for step in step_ids],
+                )
+            elif lifecycle["task_package"] != task_package:
+                raise ValueError("task lifecycle package does not match its existing session")
+            if mode == "restore":
+                connection.execute("UPDATE task_lifecycles SET resumed_at=CURRENT_TIMESTAMP WHERE session_id=?", (session_id,))
+            chat = connection.execute(
+                "SELECT status FROM socrates_chats WHERE session_id=?", (session_id,)
+            ).fetchone()
+            active = _derive_task_action(connection, session_id, project_root=project_root) if chat is not None and chat["status"] == "claimed" else _initial_task_action(connection, session_id)
+            connection.execute(
+                "UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?",
+                (active["next_action"], active["status"], session_id),
+            )
+            if start_record is not None:
+                # Opt-in сохраняется также в существующем audit-record: удаление markdown-маркера
+                # после старта не должно превращать New Product в обычную задачу для обхода gate.
+                if new_product_context(project_root, session_id):
+                    start_record = {**start_record, "mode": "new-product"}
+                connection.execute(
+                    "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, ?, 'orchestrator', ?, ?)",
+                    (session_id, "task-started", "task-lifecycle-started", json.dumps(start_record, ensure_ascii=False, sort_keys=True)),
+                )
+        return active
+    finally:
+        connection.close()
+
+
+def prepare_socrates_chat(project_root: Path, session_id: str) -> None:
+    """Mark a new task as waiting for a separate Socrates chat to claim it."""
+    if not _safe_identifier(session_id):
+        raise ValueError("Socrates chat session id is invalid")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute(
+                "INSERT INTO socrates_chats(session_id, status) VALUES (?, 'awaiting-claim') "
+                "ON CONFLICT(session_id) DO NOTHING",
+                (session_id,),
+            )
+            connection.execute("UPDATE sessions SET status='awaiting-socrates-chat', updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+            connection.execute("UPDATE task_lifecycles SET next_action='awaiting-socrates-chat' WHERE session_id=?", (session_id,))
+    finally:
+        connection.close()
+
+
+def claim_socrates_chat(project_root: Path, session_id: str, thread_id: str) -> dict[str, Any]:
+    """Bind one visible Socrates chat before it may run the task lifecycle."""
+    if not _safe_identifier(session_id) or not _safe_identifier(thread_id):
+        raise ValueError("Socrates chat identifiers must be safe")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            row = connection.execute("SELECT thread_id, status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+            if row is None:
+                raise KeyError("Task has no pending Socrates chat")
+            if row["status"] == "claimed":
+                if row["thread_id"] != thread_id:
+                    raise ValueError("Task is already claimed by a different Socrates chat")
+                action = _derive_task_action(connection, session_id, project_root=project_root)
+                return {"thread_id": thread_id, **action}
+            connection.execute(
+                "UPDATE socrates_chats SET thread_id=?, status='claimed', claimed_at=COALESCE(claimed_at, CURRENT_TIMESTAMP) WHERE session_id=?",
+                (thread_id, session_id),
+            )
+            connection.execute("UPDATE sessions SET status='active', updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+            action = _derive_task_action(connection, session_id, project_root=project_root)
+            connection.execute("UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?", (action["next_action"], action["status"], session_id))
+            connection.execute(
+                "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, 'socrates-chat-claimed', 'orchestrator', 'socrates-chat-claimed', ?)",
+                (session_id, json.dumps({"thread_id": thread_id}, ensure_ascii=False, sort_keys=True)),
+            )
+        return {"thread_id": thread_id, **action}
+    finally:
+        connection.close()
+
+
+def _derive_task_action(connection: sqlite3.Connection, session_id: str, *, project_root: Path | None = None) -> dict[str, Any]:
+    """Persist the only permitted post-transition state for one task lifecycle."""
+    escalated = connection.execute(
+        "SELECT 1 FROM guard_failures AS failure WHERE session_id=? AND status='escalated' "
+        "AND NOT EXISTS (SELECT 1 FROM guard_resolutions AS resolution WHERE resolution.failure_key=failure.idempotency_key) LIMIT 1", (session_id,)
+    ).fetchone()
+    if escalated is not None:
+        return {
+            "next_action": "user-escalation",
+            "status": "escalated",
+            "continuation": {
+                "kind": "escalated",
+                "reason": "guard-escalated",
+                "recommended_action": "provide-owner-direction",
+            },
+        }
+    blocked = connection.execute(
+        "SELECT 1 FROM guard_failures AS failure WHERE session_id=? AND status='blocked' "
+        "AND NOT EXISTS (SELECT 1 FROM guard_resolutions AS resolution WHERE resolution.failure_key=failure.idempotency_key) LIMIT 1", (session_id,)
+    ).fetchone()
+    if blocked is not None:
+        return {
+            "next_action": "guard-blocked",
+            "status": "blocked",
+            "continuation": {
+                "kind": "blocked",
+                "reason": "guard-blocked",
+                "recommended_action": "resolve-guard-blocker",
+            },
+        }
+    steps = connection.execute(
+        "SELECT rowid, step_id, status FROM task_steps WHERE session_id=? ORDER BY rowid", (session_id,)
+    ).fetchall()
+    step_position = next((index for index, item in enumerate(steps) if item["status"] not in {"done", "skipped"}), None)
+    step = steps[step_position] if step_position is not None else None
+    if step is None:
+        if project_root is not None:
+            capture_completion(connection, project_root, session_id)
+        return {
+            "next_action": "archive",
+            "status": "completed",
+            "continuation": {
+                "kind": "completed",
+                "reason": "workflow-complete",
+                "recommended_action": "archive-task",
+            },
+        }
+    # A legacy database can contain more than one in-progress row. The first open
+    # workflow row is authoritative; later rows were never safely dispatched.
+    for later in steps[step_position + 1:]:
+        if later["status"] == "in-progress":
+            connection.execute(
+                "UPDATE task_steps SET status='pending' WHERE session_id=? AND step_id=?",
+                (session_id, later["step_id"]),
+            )
+    if step["status"] == "pending":
+        connection.execute(
+            "UPDATE task_steps SET status='in-progress' WHERE session_id=? AND step_id=?",
+            (session_id, step["step_id"]),
+        )
+    if step["step_id"] == "human-approval":
+        continuation = _approval_continuation(project_root, session_id)
+        return {
+            "next_action": "owner-approval",
+            "status": "awaiting-owner-approval",
+            "continuation": continuation,
+        }
+    return {
+        "next_action": step["step_id"],
+        "status": "active",
+        "continuation": {"kind": "resume", "step_id": step["step_id"]},
+    }
+
+
+def _initial_task_action(connection: sqlite3.Connection, session_id: str) -> dict[str, Any]:
+    """Describe an unclaimed lifecycle without changing its workflow rows."""
+    step = connection.execute(
+        "SELECT step_id FROM task_steps WHERE session_id=? AND status NOT IN ('done', 'skipped') ORDER BY rowid LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if step is None:
+        return {"next_action": "archive", "status": "completed", "continuation": {"kind": "completed", "reason": "workflow-complete", "recommended_action": "archive-task"}}
+    return {
+        "next_action": step["step_id"],
+        "status": "active",
+        "continuation": {"kind": "resume", "step_id": step["step_id"]},
+    }
+
+
+def advance_task_step(
+    project_root: Path, session_id: str, step_id: str, status: str,
+    closure_artifact: str | None = None, closure_reason: str | None = None,
+) -> dict[str, Any]:
+    """Socrates-only durable checklist transition; steps may only move forward."""
+    if not _safe_identifier(session_id) or not _safe_identifier(step_id) or status not in {"in-progress", "done", "skipped"}:
+        raise ValueError("task step transition is invalid")
+    closing = status in {"done", "skipped"}
+    if closing:
+        if not _safe_path_reference(closure_artifact or "") or not isinstance(closure_reason, str) or not closure_reason.strip():
+            raise ValueError("closing a task step requires an evidence artifact and reason")
+        _reject_secret_fields({"closure_reason": closure_reason})
+        artifact_path = (project_root.resolve() / closure_artifact).resolve()
+        if not artifact_path.is_file() or project_root.resolve() not in artifact_path.parents:
+            raise ValueError("task step closure evidence artifact must exist below the project root")
+    elif closure_artifact is not None or closure_reason is not None:
+        raise ValueError("only a completed or skipped task step may declare closure evidence")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            chat = connection.execute("SELECT status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+            if chat is None or chat["status"] != "claimed":
+                raise PermissionError("task steps require a claimed separate Socrates chat")
+            row = connection.execute(
+                "SELECT rowid, status FROM task_steps WHERE session_id=? AND step_id=?", (session_id, step_id)
+            ).fetchone()
+            if row is None:
+                raise KeyError(step_id)
+            # Проверка внутри того же write-boundary предшествует закрытию discovery (включая
+            # skipped) и любому последующему переходу; отказ не продвигает checklist.
+            if (step_id == "discovery" and closing) or step_id in workflow_steps("planned")[2:]:
+                _require_new_product_mvp_approval(connection, project_root, session_id)
+            if row["status"] in {"done", "skipped"}:
+                if row["status"] != status:
+                    raise ValueError("completed task steps are immutable")
+            else:
+                earlier_open = connection.execute(
+                    "SELECT 1 FROM task_steps WHERE session_id=? AND rowid<? AND status NOT IN ('done', 'skipped') LIMIT 1",
+                    (session_id, row["rowid"]),
+                ).fetchone()
+                if earlier_open is not None:
+                    raise ValueError("task steps must advance in workflow order")
+                if (step_id == "human-approval" and closing) or (step_id == "implementation" and row["status"] == "pending"):
+                    if step_id == "human-approval" and status == "skipped":
+                        raise ValueError("planned approval gate cannot be skipped")
+                    readiness = implementation_readiness(project_root, session_id)
+                    if not readiness["ready"]:
+                        raise ValueError("Implementation requires current approval: " + "; ".join(readiness["reasons"]))
+                connection.execute(
+                    "UPDATE task_steps SET status=?, closure_artifact=?, closure_reason=? WHERE session_id=? AND step_id=?",
+                    (status, closure_artifact, closure_reason, session_id, step_id),
+                )
+            active = _derive_task_action(connection, session_id, project_root=project_root)
+            connection.execute(
+                "UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?",
+                (active["next_action"], active["status"], session_id),
+            )
+        return {"step_id": step_id, "step_status": status, "closure_artifact": closure_artifact, **active}
+    finally:
+        connection.close()
+
+
+def _new_product_mvp_scope(connection: sqlite3.Connection, project_root: Path, session_id: str) -> dict[str, object] | None:
+    """Распознать opt-in по состоянию или старому audit trail; обычные задачи не менять."""
+    lifecycle = connection.execute("SELECT 1 FROM task_lifecycles WHERE session_id=?", (session_id,)).fetchone()
+    if lifecycle is None:
+        return None
+    records = connection.execute(
+        "SELECT kind, evidence_json FROM records WHERE session_id=? AND actor='orchestrator' "
+        "AND kind IN ('task-started', 'new-product-mvp-approved')", (session_id,)
+    ).fetchall()
+    recorded_mode = any(
+        row["kind"] == "new-product-mvp-approved" or json.loads(row["evidence_json"]).get("mode") == "new-product"
+        for row in records
+    )
+    if not recorded_mode and not new_product_context(project_root, session_id):
+        return None
+    return new_product_mvp_preview(project_root, session_id)
+
+
+def _mvp_decision_digest(project_root: Path, session_id: str, artifact: str) -> str:
+    """Связать решение с существующим evidence-файлом именно этого task package, а не чужим."""
+    if not _safe_path_reference(artifact):
+        raise ValueError("MVP decision requires a safe task-local evidence artifact")
+    package = package_path(project_root, session_id)
+    evidence = (package / "evidence").resolve()
+    path = (project_root.resolve() / artifact).resolve(strict=True)
+    if not evidence.is_relative_to(package) or not path.is_relative_to(evidence) or not path.is_file():
+        raise ValueError("MVP decision artifact must exist inside this task's evidence directory")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _require_new_product_mvp_approval(connection: sqlite3.Connection, project_root: Path, session_id: str) -> dict[str, object] | None:
+    """Return the approved contract for lifecycle or delegation checks."""
+    scope = _new_product_mvp_scope(connection, project_root, session_id)
+    if scope is None:
+        return
+    row = connection.execute(
+        "SELECT evidence_json FROM records WHERE session_id=? AND kind='new-product-mvp-approved' "
+        "AND actor='orchestrator' ORDER BY id DESC LIMIT 1", (session_id,)
+    ).fetchone()
+    message = (
+        "New Product planning requires current MVP owner approval bound to mvp-scope.json; "
+        "use socrates approve-mvp --preview. Legacy spec-only approval is insufficient. "
+        "Record the exact prior explicit chat decision if it covers this contract; otherwise obtain "
+        "an owner decision on the change. Do not ask a duplicate question."
+    )
+    if row is None:
+        raise PermissionError(message)
+    try:
+        approval = json.loads(row["evidence_json"])
+        if (
+            not isinstance(approval, dict)
+            or not all(approval.get(key) == scope[key] for key in ("task_id", "scope_artifact", "scope_sha256", "scope"))
+            or approval.get("approved") is not True
+            or approval.get("approved_by") != "human"
+            or approval.get("approval_method") != "agent-attested-chat"
+            or not isinstance(approval.get("chat_reference"), str)
+            or not approval["chat_reference"].strip()
+            or _mvp_decision_digest(project_root, session_id, approval.get("decision_artifact", "")) != approval.get("decision_artifact_sha256")
+        ):
+            raise PermissionError(message)
+    except (OSError, ValueError):
+        raise PermissionError(message) from None
+    return scope
+
+
+def attest_new_product_mvp_approval(
+    project_root: Path, session_id: str, reviewed_scope_sha256: str,
+    chat_reference: str, decision_artifact: str, actor: str = "orchestrator", *, thread_id: str,
+) -> dict[str, Any]:
+    """Record an owner decision attested by the task's claimed Socrates chat.
+
+    An earlier explicit decision must cover the exact structured contract.
+    Comparing thread IDs does not authenticate the chat or owner independently.
+    """
+    if actor != "orchestrator" or not _safe_identifier(session_id):
+        raise ValueError("only the orchestrator may attest MVP owner approval")
+    if not _safe_identifier(thread_id):
+        raise ValueError("Socrates chat thread id must be safe")
+    if not isinstance(chat_reference, str) or not chat_reference.strip() or len(chat_reference) > 256 or any(c in chat_reference for c in "\r\n"):
+        raise ValueError("A short source chat reference is required")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            chat = connection.execute("SELECT thread_id, status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+            if chat is None or chat["status"] != "claimed":
+                raise PermissionError("MVP owner approval requires a claimed separate Socrates chat")
+            if chat["thread_id"] != thread_id:
+                raise PermissionError("MVP owner approval thread id does not match the claimed Socrates chat")
+            scope = _new_product_mvp_scope(connection, project_root, session_id)
+            if scope is None:
+                raise ValueError("MVP approval requires an existing New Product task lifecycle")
+            if reviewed_scope_sha256 != scope["scope_sha256"]:
+                raise ValueError(
+                    "The MVP contract changed after preview; inspect the new preview and record an explicit "
+                    "owner decision covering it. Reuse an existing exact decision; do not ask twice."
+                )
+            evidence = {
+                **scope,
+                "approved": True,
+                "approved_by": "human",
+                "approval_method": "agent-attested-chat",
+                "chat_reference": chat_reference.strip(),
+                "decision_artifact": decision_artifact,
+                "decision_artifact_sha256": _mvp_decision_digest(project_root, session_id, decision_artifact),
+            }
+            _reject_secret_fields(evidence)
+            connection.execute(
+                "INSERT INTO records(session_id, kind, actor, summary, evidence_json) "
+                "VALUES (?, 'new-product-mvp-approved', 'orchestrator', 'mvp-owner-scope-approved', ?)",
+                (session_id, json.dumps(evidence, ensure_ascii=False, sort_keys=True)),
+            )
+            connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+        return evidence
+    finally:
+        connection.close()
+
+
+def record(project_root: Path, session_id: str, kind: str, actor: str, summary: str, evidence: dict[str, Any]) -> None:
+    if actor != "orchestrator" or not all(_safe_identifier(value) for value in (session_id, kind)) or not isinstance(summary, str) or not summary.strip() or not isinstance(evidence, dict):
+        raise ValueError("only the orchestrator may persist records with safe identifiers, summary, and object evidence")
+    if kind == "new-product-mvp-approved":
+        raise ValueError("MVP owner approval must use the claimed Socrates attestation operation")
+    if kind == "guard-retry-succeeded":
+        raise ValueError("Guard retry success must use its claimed Socrates transition")
+    _reject_secret_fields({"summary": summary, "evidence": evidence})
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        connection.execute(
+            "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, ?, ?, ?, ?)",
+            (session_id, kind, actor, summary, json.dumps(evidence, ensure_ascii=False, sort_keys=True)),
+        )
+        connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def submit_request(project_root: Path, request: dict[str, Any], actor: str = "orchestrator") -> bool:
+    """Queue one bounded, project-local delegation request; duplicate retries are harmless."""
+    if actor != "orchestrator" or not _valid_request(request):
+        raise ValueError("only the orchestrator may submit a valid delegation request")
+    _reject_secret_fields(request)
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        payload = dict(request)
+        if request["agent"] == "plan":
+            scope = _require_new_product_mvp_approval(connection, project_root, request["session_id"])
+            if scope is not None:
+                if request["scope_artifact"] != scope["scope_artifact"] or request["task_id"] != request["session_id"]:
+                    raise ValueError("New Product Plan request requires this task's authoritative mvp-scope.json scope_artifact")
+                # Reapproval must not rebind an already queued request to a new scope.
+                payload["_new_product_mvp_scope_sha256"] = scope["scope_sha256"]
+        cursor = connection.execute(
+            "INSERT INTO delegation_requests(idempotency_key, session_id, agent, payload_json) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(idempotency_key) DO NOTHING",
+            (request["idempotency_key"], request["session_id"], request["agent"], json.dumps(payload, ensure_ascii=False, sort_keys=True)),
+        )
+        connection.commit()
+        return cursor.rowcount == 1
+    finally:
+        connection.close()
+
+
+def pending_requests(project_root: Path, session_id: str) -> list[dict[str, Any]]:
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        rows = connection.execute(
+            "SELECT request.idempotency_key, request.agent, request.payload_json, request.status, request.created_at "
+            "FROM delegation_requests AS request WHERE request.session_id=? "
+            "AND request.status IN ('pending', 'dispatched') "
+            "AND NOT EXISTS (SELECT 1 FROM result_outbox AS result WHERE result.request_id=request.idempotency_key) "
+            "ORDER BY request.id", (session_id,)
+        ).fetchall()
+        requests = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            diagnostic = None
+            if row["agent"] == "plan" and row["status"] == "pending":
+                diagnostic = _new_product_plan_request_diagnostic(connection, project_root, session_id, payload)
+            payload.pop("_new_product_mvp_scope_sha256", None)
+            item = {"idempotency_key": row["idempotency_key"], "agent": row["agent"], "status": row["status"], "payload": payload, "created_at": row["created_at"]}
+            if diagnostic is not None:
+                item["dispatch_guard"] = diagnostic
+            requests.append(item)
+        return requests
+    finally:
+        connection.close()
+
+
+def _new_product_plan_request_diagnostic(
+    connection: sqlite3.Connection, project_root: Path, session_id: str, payload: dict[str, Any],
+) -> dict[str, str] | None:
+    """Diagnose an undispatched plan request without changing its stored status."""
+    try:
+        approval_current = True
+        try:
+            scope = _require_new_product_mvp_approval(connection, project_root, session_id)
+        except PermissionError:
+            approval_current = False
+            # Distinguish stale scope from missing approval without granting dispatch.
+            scope = _new_product_mvp_scope(connection, project_root, session_id)
+        if scope is None:
+            return None
+        if (
+            payload.get("_new_product_mvp_scope_sha256") != scope["scope_sha256"]
+            or payload.get("scope_artifact") != scope["scope_artifact"]
+            or payload.get("task_id") != session_id
+        ):
+            return {"state": "obsolete", "reason": "mvp-scope-pin-mismatch", "recommended_action": "replace-plan-request"}
+        if not approval_current:
+            return {"state": "blocked", "reason": "mvp-owner-approval-required", "recommended_action": "record-exact-owner-decision"}
+    except (OSError, ValueError):
+        return {"state": "blocked", "reason": "mvp-scope-unavailable", "recommended_action": "inspect-mvp-scope-preview"}
+    return None
+
+
+def mark_request_dispatched(project_root: Path, idempotency_key: str, actor: str = "orchestrator", *, session_id: str | None = None) -> bool:
+    """Record one hand-off without changing the request's immutable scope payload."""
+    if actor != "orchestrator" or not _safe_identifier(idempotency_key):
+        raise ValueError("only the orchestrator may dispatch a safe request identifier")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status, agent, session_id, payload_json FROM delegation_requests WHERE idempotency_key=?", (idempotency_key,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(idempotency_key)
+            if session_id is not None and row["session_id"] != session_id:
+                raise ValueError("request does not belong to this Socrates session")
+            if row["status"] == "dispatched":
+                return False
+            if row["agent"] == "plan":
+                diagnostic = _new_product_plan_request_diagnostic(
+                    connection, project_root, row["session_id"], json.loads(row["payload_json"]),
+                )
+                if diagnostic is not None:
+                    raise PermissionError(
+                        "New Product Plan request is {state}: {reason}; "
+                        "{recommended_action}. Socrates must replace obsolete requests with a fresh "
+                        "idempotency key after recording the exact owner decision; no duplicate owner approval."
+                        .format(**diagnostic)
+                    )
+            baseline = output_baseline(project_root, json.loads(row["payload_json"]))
+            connection.execute(
+                "INSERT INTO journal_output_baselines(request_id, baseline_json) VALUES (?, ?)",
+                (idempotency_key, json.dumps(baseline, sort_keys=True)),
+            )
+            connection.execute(
+                "UPDATE delegation_requests SET status='dispatched', dispatched_at=CURRENT_TIMESTAMP WHERE idempotency_key=?",
+                (idempotency_key,),
+            )
+        return True
+    finally:
+        connection.close()
+
+
+def submit_result(project_root: Path, result: dict[str, Any]) -> bool:
+    """Durably enqueue a specialist result. Duplicate retries are harmless."""
+    required = {"idempotency_key", "request_id", "session_id", "agent", "summary", "artifacts", "findings", "decisions"}
+    if not isinstance(result, dict) or set(result) != required:
+        raise ValueError("result does not satisfy the delegation-result contract")
+    if not all(_safe_identifier(result[field]) for field in ("idempotency_key", "request_id", "session_id")) or not isinstance(result["summary"], str) or not result["summary"].strip():
+        raise ValueError("result does not satisfy the delegation-result contract")
+    if result["agent"] not in CANONICAL_AGENTS - {"orchestrator"} or not _valid_result_items(result):
+        raise ValueError("result does not satisfy the delegation-result contract")
+    _reject_secret_fields(result)
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            request = connection.execute(
+                "SELECT session_id, agent, status FROM delegation_requests WHERE idempotency_key=?", (result["request_id"],)
+            ).fetchone()
+            if request is None or request["status"] != "dispatched":
+                raise ValueError("result requires a matching dispatched delegation request")
+            if request["session_id"] != result["session_id"] or request["agent"] != result["agent"]:
+                raise ValueError("result does not match the delegated session or agent")
+            cursor = connection.execute(
+                "INSERT INTO result_outbox(idempotency_key, request_id, session_id, agent, payload_json) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(idempotency_key) DO NOTHING",
+                (result["idempotency_key"], result["request_id"], result["session_id"], result["agent"], json.dumps(result, ensure_ascii=False, sort_keys=True)),
+            )
+        return cursor.rowcount == 1
+    finally:
+        connection.close()
+
+
+def acknowledge_result(project_root: Path, idempotency_key: str, actor: str = "orchestrator", *, session_id: str | None = None) -> bool:
+    """Atomically persist a queued result and mark it acknowledged by the orchestrator."""
+    if actor != "orchestrator" or not _safe_identifier(idempotency_key):
+        raise ValueError("only the orchestrator may acknowledge a safe result identifier")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT session_id, agent, payload_json, status FROM result_outbox WHERE idempotency_key=?", (idempotency_key,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(idempotency_key)
+            if session_id is not None and row["session_id"] != session_id:
+                raise ValueError("result does not belong to this Socrates session")
+            if row["status"] == "acknowledged":
+                return False
+            payload = json.loads(row["payload_json"])
+            baseline = connection.execute(
+                "SELECT request.payload_json, baseline.baseline_json FROM delegation_requests AS request "
+                "JOIN journal_output_baselines AS baseline ON baseline.request_id=request.idempotency_key "
+                "WHERE request.idempotency_key=? AND request.status='dispatched' AND request.session_id=? AND request.agent=?",
+                (payload["request_id"], row["session_id"], row["agent"]),
+            ).fetchone()
+            if baseline is not None and any("sha256" in artifact for artifact in payload["artifacts"]):
+                outputs = verify_outputs(
+                    project_root, payload, json.loads(baseline["payload_json"]), json.loads(baseline["baseline_json"]),
+                )
+                if outputs:
+                    connection.execute(
+                        "INSERT INTO journal_contribution_proofs(result_id, evidence_json) VALUES (?, ?)",
+                        (idempotency_key, json.dumps(outputs, sort_keys=True)),
+                    )
+            connection.execute(
+                "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, ?, ?, ?, ?)",
+                (row["session_id"], "agent-result", actor, payload["summary"], row["payload_json"]),
+            )
+            connection.execute(
+                "UPDATE result_outbox SET status='acknowledged', acknowledged_at=CURRENT_TIMESTAMP WHERE idempotency_key=?",
+                (idempotency_key,),
+            )
+            connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (row["session_id"],))
+        return True
+    finally:
+        connection.close()
+
+
+def pending_results(project_root: Path, session_id: str) -> list[dict[str, Any]]:
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        rows = connection.execute(
+            "SELECT idempotency_key, agent, payload_json, created_at FROM result_outbox "
+            "WHERE session_id=? AND status='pending' ORDER BY id", (session_id,)
+        ).fetchall()
+    finally:
+        connection.close()
+    return [{"idempotency_key": row["idempotency_key"], "agent": row["agent"], "payload": json.loads(row["payload_json"]), "created_at": row["created_at"]} for row in rows]
+
+
+def restore(project_root: Path, session_id: str) -> dict[str, Any]:
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        session = connection.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if session is None:
+            raise KeyError(session_id)
+        rows = connection.execute(
+            "SELECT kind, actor, summary, evidence_json, created_at FROM records WHERE session_id=? ORDER BY id", (session_id,)
+        ).fetchall()
+        failures = connection.execute(
+            "SELECT idempotency_key, incident_id, taxonomy, guard, evidence_artifact, policy, status, created_at "
+            "FROM guard_failures WHERE session_id=? ORDER BY id", (session_id,)
+        ).fetchall()
+        outcomes = connection.execute(
+            "SELECT idempotency_key, failure_key, guard, outcome, attempt, evidence_artifact, created_at "
+            "FROM guard_outcomes WHERE session_id=? ORDER BY id", (session_id,)
+        ).fetchall()
+        resolutions = connection.execute(
+            "SELECT failure_key, owner_direction, evidence_artifact, resolved_at FROM guard_resolutions "
+            "WHERE session_id=? ORDER BY resolved_at", (session_id,)
+        ).fetchall()
+        lifecycle = connection.execute(
+            "SELECT task_package, next_action, status, started_at, resumed_at FROM task_lifecycles WHERE session_id=?", (session_id,)
+        ).fetchone()
+        socrates_chat = connection.execute(
+            "SELECT thread_id, status, created_at, claimed_at FROM socrates_chats WHERE session_id=?", (session_id,)
+        ).fetchone()
+        steps = connection.execute(
+            "SELECT step_id, status, closure_artifact, closure_reason FROM task_steps WHERE session_id=? ORDER BY rowid", (session_id,)
+        ).fetchall()
+    finally:
+        connection.close()
+    lifecycle_payload = dict(lifecycle) if lifecycle is not None else None
+    if lifecycle_payload is not None:
+        lifecycle_payload["continuation"] = _continuation_from_lifecycle(lifecycle_payload, project_root, session_id)
+    return {
+        "session": dict(session),
+        "records": [{**dict(row), "evidence": json.loads(row["evidence_json"])} for row in rows],
+        "guard_failures": [dict(row) for row in failures],
+        "guard_outcomes": [dict(row) for row in outcomes],
+        "guard_resolutions": [dict(row) for row in resolutions],
+        "lifecycle": lifecycle_payload,
+        "socrates_chat": dict(socrates_chat) if socrates_chat is not None else None,
+        "steps": [dict(row) for row in steps],
+    }
+
+
+def _approval_continuation(project_root: Path | None, session_id: str) -> dict[str, str]:
+    try:
+        delegated = project_root is not None and delegation_preview(project_root, session_id)["state"] == "active"
+    except (ValueError, OSError):
+        delegated = False
+    if delegated:
+        return {"kind": "await-root-approval", "reason": "root-approval-required", "recommended_action": "request-root-decision"}
+    return {"kind": "await-owner-approval", "reason": "owner-approval-required", "recommended_action": "approve-reviewed-package"}
+
+
+def _continuation_from_lifecycle(lifecycle: dict[str, Any], project_root: Path | None = None, session_id: str = "") -> dict[str, str]:
+    """Explain a persisted lifecycle state without changing durable task data."""
+    status = lifecycle.get("status")
+    next_action = lifecycle.get("next_action")
+    if status == "awaiting-owner-approval":
+        return _approval_continuation(project_root, session_id)
+    if status == "blocked":
+        return {"kind": "blocked", "reason": "guard-blocked", "recommended_action": "resolve-guard-blocker"}
+    if status == "escalated":
+        return {"kind": "escalated", "reason": "guard-escalated", "recommended_action": "provide-owner-direction"}
+    if status == "completed" and next_action == "archived":
+        return {"kind": "archived", "reason": "workflow-archived", "recommended_action": "start-next-task"}
+    if status == "completed":
+        return {"kind": "completed", "reason": "workflow-complete", "recommended_action": "archive-task"}
+    if next_action == "awaiting-socrates-chat":
+        return {
+            "kind": "await-socrates-claim",
+            "reason": "separate-socrates-chat-required",
+            "recommended_action": "claim-separate-socrates-chat",
+        }
+    return {"kind": "resume", "step_id": str(next_action)}
+
+
+def _guard_retry_success_records(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Reject malformed reserved records instead of guessing recovery authority."""
+    expected = {"session_id", "thread_id", "idempotency_key", "guard", "incident_id", "failure_key", "evidence_artifact", "evidence_sha256"}
+    result = []
+    for row in connection.execute("SELECT session_id, evidence_json FROM records WHERE kind='guard-retry-succeeded'"):
+        try:
+            value = json.loads(row["evidence_json"])
+            valid = (isinstance(value, dict) and set(value) == expected
+                     and all(_safe_identifier(value[name]) for name in ("session_id", "thread_id", "idempotency_key", "guard", "incident_id", "failure_key"))
+                     and _safe_path_reference(value["evidence_artifact"])
+                     and isinstance(value["evidence_sha256"], str)
+                     and re.fullmatch(r"[0-9a-f]{64}", value["evidence_sha256"]) is not None
+                     and value["session_id"] == row["session_id"])
+        except (TypeError, ValueError, KeyError):
+            valid = False
+        if not valid:
+            raise ValueError("Malformed Guard retry success record; manual recovery required")
+        result.append(value)
+    return result
+
+
+def _persist_guard_failure(
+    project_root: Path,
+    session_id: str,
+    idempotency_key: str,
+    incident_id: str,
+    taxonomy: str,
+    guard: str,
+    evidence_artifact: str,
+    policy: str,
+) -> dict[str, Any]:
+    """Private Socrates persistence primitive; public callers use socrates.py."""
+    if (
+        not all(_safe_identifier(value) for value in (session_id, idempotency_key, incident_id, taxonomy, guard))
+        or not _safe_path_reference(evidence_artifact)
+        or policy not in {"block", "retry-then-escalate"}
+    ):
+        raise ValueError("Guard failure is invalid")
+    root = project_root.resolve()
+    artifact_path = (root / evidence_artifact).resolve()
+    if not artifact_path.is_file() or root not in artifact_path.parents:
+        raise ValueError("Guard failure evidence artifact must exist below the project root")
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT failure.idempotency_key, failure.session_id, failure.incident_id, failure.taxonomy, failure.guard, failure.evidence_artifact, "
+                "failure.policy, failure.status, outcome.idempotency_key AS outcome_key, outcome.outcome, outcome.attempt "
+                "FROM guard_failures AS failure LEFT JOIN guard_outcomes AS outcome ON outcome.failure_key=failure.idempotency_key "
+                "WHERE failure.idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                if (existing["session_id"], existing["incident_id"], existing["taxonomy"], existing["guard"], existing["evidence_artifact"], existing["policy"]) != (session_id, incident_id, taxonomy, guard, evidence_artifact, policy):
+                    raise ValueError("Guard failure idempotency key conflicts with an existing record")
+                action = _derive_task_action(connection, session_id, project_root=root)
+                connection.execute(
+                    "UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?",
+                    (action["next_action"], action["status"], session_id),
+                )
+                return {"created": False, "failure": _guard_failure_payload(existing), **action}
+            session = connection.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone()
+            if session is None:
+                raise KeyError(session_id)
+            # Completed incidents remain reserved even after their active lock is removed.
+            for completed in _guard_retry_success_records(connection):
+                if (completed["session_id"], completed["guard"], completed["incident_id"]) == (session_id, guard, incident_id):
+                    raise ValueError("a completed Guard incident id cannot be reused")
+            previous_incident = connection.execute(
+                "SELECT status FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=?",
+                (session_id, guard, incident_id),
+            ).fetchone()
+            if previous_incident is not None and previous_incident["status"] != "retrying":
+                raise ValueError("a terminal Guard incident id cannot be reused")
+            active_incident = connection.execute(
+                "SELECT incident_id FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND status='retrying'",
+                (session_id, guard),
+            ).fetchone()
+            if active_incident is not None and active_incident["incident_id"] != incident_id:
+                raise ValueError("a retry must retain the active Guard incident id")
+            prior_failures = connection.execute(
+                "SELECT COUNT(*) FROM guard_failures WHERE session_id=? AND incident_id=? AND taxonomy=? AND guard=?",
+                (session_id, incident_id, taxonomy, guard),
+            ).fetchone()[0]
+            attempt = int(prior_failures) + 1
+            outcome = "block" if policy == "block" else ("retry" if attempt < 3 else "escalate")
+            status = {"retry": "retrying", "block": "blocked", "escalate": "escalated"}[outcome]
+            connection.execute(
+                "INSERT INTO guard_failures(idempotency_key, session_id, incident_id, taxonomy, guard, evidence_artifact, policy, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (idempotency_key, session_id, incident_id, taxonomy, guard, evidence_artifact, policy, status),
+            )
+            outcome_key = f"{idempotency_key}.outcome"
+            connection.execute(
+                "INSERT INTO guard_outcomes(idempotency_key, failure_key, session_id, guard, outcome, attempt, evidence_artifact) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (outcome_key, idempotency_key, session_id, guard, outcome, attempt, evidence_artifact),
+            )
+            connection.execute(
+                "INSERT INTO guard_incidents_v15(session_id, guard, incident_id, status) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(session_id, guard, incident_id) DO UPDATE SET status=excluded.status",
+                (session_id, guard, incident_id, status),
+            )
+            connection.execute(
+                "INSERT INTO guard_trace_outbox(failure_key, event_json) VALUES (?, ?)",
+                (
+                    idempotency_key,
+                    json.dumps(
+                        {"idempotency_key": idempotency_key, "kind": "guard-failure", "gate": guard,
+                         "task_id": session_id, "status": status, "artifacts": [evidence_artifact]},
+                        ensure_ascii=False, sort_keys=True,
+                    ),
+                ),
+            )
+            connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+            action = _derive_task_action(connection, session_id, project_root=root)
+            connection.execute(
+                "UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?",
+                (action["next_action"], action["status"], session_id),
+            )
+            row = connection.execute(
+                "SELECT failure.idempotency_key, failure.session_id, failure.incident_id, failure.taxonomy, failure.guard, failure.evidence_artifact, "
+                "failure.policy, failure.status, outcome.idempotency_key AS outcome_key, outcome.outcome, outcome.attempt "
+                "FROM guard_failures AS failure JOIN guard_outcomes AS outcome ON outcome.failure_key=failure.idempotency_key "
+                "WHERE failure.idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+        return {"created": True, "failure": _guard_failure_payload(row), **action}
+    finally:
+        connection.close()
+
+
+def record_guard_retry_success(
+    project_root: Path, session_id: str, thread_id: str, idempotency_key: str,
+    guard: str, incident_id: str, failure_key: str, evidence_artifact: str,
+) -> dict[str, Any]:
+    """Record one evidenced successful retry and release only its exact lock.
+
+    The record is a durable tombstone in the existing records table. Old runtimes
+    cannot enforce that tombstone and must not write a recovered database.
+    """
+    if not all(_safe_identifier(value) for value in (session_id, thread_id, idempotency_key, guard, incident_id, failure_key)):
+        raise ValueError("Guard retry success identity is invalid")
+    if not _safe_path_reference(evidence_artifact):
+        raise ValueError("Guard retry success evidence is invalid")
+    root = project_root.resolve()
+    artifact = (root / evidence_artifact).resolve()
+    if not artifact.is_file() or root not in artifact.parents:
+        raise ValueError("Guard retry success evidence must exist below the project root")
+    evidence = {"session_id": session_id, "thread_id": thread_id, "idempotency_key": idempotency_key,
+                "guard": guard, "incident_id": incident_id, "failure_key": failure_key,
+                "evidence_artifact": evidence_artifact, "evidence_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            chat = connection.execute("SELECT thread_id, status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+            if chat is None or chat["status"] != "claimed" or chat["thread_id"] != thread_id:
+                raise PermissionError("Guard retry success requires the claimed Socrates chat")
+            for previous in _guard_retry_success_records(connection):
+                if previous["idempotency_key"] == idempotency_key:
+                    if previous != evidence:
+                        raise ValueError("Guard retry success idempotency key conflicts with an existing record")
+                    return {"created": False, **previous}
+                if (previous["session_id"], previous["guard"], previous["incident_id"]) == (session_id, guard, incident_id):
+                    raise ValueError("Guard retry incident is already completed")
+            incident = connection.execute(
+                "SELECT status FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=?",
+                (session_id, guard, incident_id),
+            ).fetchone()
+            if incident is None or incident["status"] != "retrying":
+                raise ValueError("Guard incident is not the active retrying incident")
+            history = connection.execute(
+                "SELECT failure.idempotency_key, failure.status, failure.taxonomy, failure.policy, failure.evidence_artifact, outcome.outcome "
+                "FROM guard_failures AS failure LEFT JOIN guard_outcomes AS outcome ON outcome.failure_key=failure.idempotency_key "
+                "WHERE failure.session_id=? AND failure.guard=? AND failure.incident_id=? ORDER BY failure.id",
+                (session_id, guard, incident_id),
+            ).fetchall()
+            if (not history or history[-1]["idempotency_key"] != failure_key
+                    or any(row["status"] != "retrying" or row["outcome"] != "retry" for row in history)
+                    or len({(row["taxonomy"], row["policy"]) for row in history}) != 1):
+                raise ValueError("Guard retry success requires an unambiguous latest retry failure")
+            if evidence_artifact in {row["evidence_artifact"] for row in history}:
+                raise ValueError("Guard retry success requires a fresh evidence artifact")
+            connection.execute(
+                "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, 'guard-retry-succeeded', 'orchestrator', 'guard-retry-succeeded', ?)",
+                (session_id, json.dumps(evidence, ensure_ascii=False, sort_keys=True)),
+            )
+            removed = connection.execute(
+                "DELETE FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=? AND status='retrying'",
+                (session_id, guard, incident_id),
+            )
+            if removed.rowcount != 1:
+                raise ValueError("Guard retry lock changed before completion")
+            connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+        return {"created": True, **evidence}
+    finally:
+        connection.close()
+
+
+def resolve_guard_failure(
+    project_root: Path,
+    session_id: str,
+    failure_key: str,
+    evidence_artifact: str,
+    owner_direction: str,
+) -> dict[str, Any]:
+    """Record an owner-authorized resolution and resume the preserved workflow step."""
+    if not all(_safe_identifier(value) for value in (session_id, failure_key)):
+        raise ValueError("Guard resolution is invalid")
+    if not _safe_path_reference(evidence_artifact) or not isinstance(owner_direction, str) or not owner_direction.strip():
+        raise ValueError("Guard resolution requires evidence and owner direction")
+    _reject_secret_fields({"owner_direction": owner_direction})
+    root = project_root.resolve()
+    artifact_path = (root / evidence_artifact).resolve()
+    if not artifact_path.is_file() or root not in artifact_path.parents:
+        raise ValueError("Guard resolution evidence artifact must exist below the project root")
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            chat = connection.execute("SELECT status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+            if chat is None or chat["status"] != "claimed":
+                raise PermissionError("Guard resolution requires a claimed separate Socrates chat")
+            failure = connection.execute(
+                "SELECT guard, incident_id, status FROM guard_failures WHERE idempotency_key=? AND session_id=?",
+                (failure_key, session_id),
+            ).fetchone()
+            if failure is None:
+                raise KeyError(failure_key)
+            if failure["status"] not in {"blocked", "escalated"}:
+                raise ValueError("Only blocked or escalated Guard failures may be resolved")
+            existing = connection.execute(
+                "SELECT 1 FROM guard_resolutions WHERE failure_key=?", (failure_key,)
+            ).fetchone()
+            created = existing is None
+            if created:
+                connection.execute(
+                    "INSERT INTO guard_resolutions(failure_key, session_id, owner_direction, evidence_artifact) VALUES (?, ?, ?, ?)",
+                    (failure_key, session_id, owner_direction.strip(), evidence_artifact),
+                )
+                connection.execute(
+                    "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, 'guard-resolved', 'orchestrator', 'guard-resolved', ?)",
+                    (session_id, json.dumps({"failure_key": failure_key, "guard": failure["guard"], "incident_id": failure["incident_id"], "owner_direction": owner_direction.strip(), "evidence_artifact": evidence_artifact}, ensure_ascii=False, sort_keys=True)),
+                )
+                connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+            action = _derive_task_action(connection, session_id, project_root=root)
+            connection.execute(
+                "UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?",
+                (action["next_action"], action["status"], session_id),
+            )
+        return {"created": created, "failure_key": failure_key, "evidence_artifact": evidence_artifact, **action}
+    finally:
+        connection.close()
+
+
+def archive_completed_lifecycle(project_root: Path, session_id: str, reason: str) -> dict[str, str]:
+    """Record that a claimed Socrates task has moved to its recoverable archive."""
+    if not _safe_identifier(session_id) or not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Task archive requires a session and reason")
+    _reject_secret_fields({"reason": reason})
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            _assert_archiveable_lifecycle(connection, session_id)
+            existing = connection.execute(
+                "SELECT 1 FROM records WHERE session_id=? AND kind='task-archived' LIMIT 1", (session_id,)
+            ).fetchone()
+            if existing is None:
+                connection.execute(
+                    "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, 'task-archived', 'orchestrator', 'task-archived', ?)",
+                    (session_id, json.dumps({"reason": reason.strip()}, ensure_ascii=False, sort_keys=True)),
+                )
+            connection.execute("UPDATE sessions SET status='archived', updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+            connection.execute("UPDATE task_lifecycles SET next_action='archived' WHERE session_id=?", (session_id,))
+        return {"session_id": session_id, "status": "archived"}
+    finally:
+        connection.close()
+
+
+def archive_preflight(project_root: Path, session_id: str) -> None:
+    """Verify archive authority before the recoverable package move begins."""
+    if not _safe_identifier(session_id):
+        raise ValueError("Task archive requires a safe session")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        _assert_archiveable_lifecycle(connection, session_id)
+    finally:
+        connection.close()
+
+
+def _assert_archiveable_lifecycle(connection: sqlite3.Connection, session_id: str) -> None:
+    chat = connection.execute("SELECT status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+    lifecycle = connection.execute("SELECT status FROM task_lifecycles WHERE session_id=?", (session_id,)).fetchone()
+    if chat is None or chat["status"] != "claimed":
+        raise PermissionError("Task archive requires a claimed separate Socrates chat")
+    if lifecycle is None or lifecycle["status"] != "completed":
+        raise ValueError("Only a completed task lifecycle may be archived")
+
+
+def _guard_failure_payload(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "idempotency_key": row["idempotency_key"],
+        "session_id": row["session_id"],
+        "incident_id": row["incident_id"],
+        "taxonomy": row["taxonomy"],
+        "guard": row["guard"],
+        "evidence_artifact": row["evidence_artifact"],
+        "policy": row["policy"],
+        "status": row["status"],
+        "outcome": row["outcome"],
+        "attempt": row["attempt"],
+        "outcome_idempotency_key": row["outcome_key"],
+    }
+
+
+def pending_guard_traces(project_root: Path) -> list[dict[str, Any]]:
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        rows = connection.execute(
+            "SELECT failure_key, event_json FROM guard_trace_outbox WHERE status='pending' ORDER BY created_at"
+        ).fetchall()
+        return [{"failure_key": row["failure_key"], "event": json.loads(row["event_json"])} for row in rows]
+    finally:
+        connection.close()
+
+
+def mark_guard_trace_delivered(project_root: Path, failure_key: str) -> bool:
+    if not _safe_identifier(failure_key):
+        raise ValueError("Guard trace failure key must be safe")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            cursor = connection.execute(
+                "UPDATE guard_trace_outbox SET status='delivered', delivered_at=CURRENT_TIMESTAMP "
+                "WHERE failure_key=? AND status='pending'",
+                (failure_key,),
+            )
+        return cursor.rowcount == 1
+    finally:
+        connection.close()
+
+
+def _reject_secret_fields(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            normalized = "".join(character for character in str(key).lower() if character.isalnum())
+            if any(marker in normalized for marker in SECRET_FIELD_MARKERS):
+                raise ValueError("memory payload must not contain a secret-like field")
+            _reject_secret_fields(nested)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_secret_fields(item)
+    elif isinstance(value, str) and any(pattern.search(value) for pattern in SECRET_VALUE_PATTERNS):
+        raise ValueError("memory payload must not contain a secret-like value")
+
+
+def _valid_result_items(result: dict[str, Any]) -> bool:
+    artifacts = result["artifacts"]
+    findings = result["findings"]
+    decisions = result["decisions"]
+    if not all(isinstance(items, list) for items in (artifacts, findings, decisions)):
+        return False
+    return (
+        all(
+            isinstance(item, dict) and set(item) in ({"path"}, {"path", "sha256"})
+            and _safe_path_reference(item["path"])
+            and ("sha256" not in item or isinstance(item["sha256"], str) and bool(re.fullmatch(r"[a-f0-9]{64}", item["sha256"])))
+            for item in artifacts
+        )
+        and all(_valid_index_item(item) for item in findings)
+        and all(_valid_index_item(item) for item in decisions)
+    )
+
+
+def _valid_request(request: Any) -> bool:
+    required = {"idempotency_key", "session_id", "agent", "task_id", "scope_artifact", "input_artifacts", "required_outputs"}
+    return (
+        isinstance(request, dict)
+        and set(request) == required
+        and all(_safe_identifier(request[field]) for field in ("idempotency_key", "session_id", "task_id"))
+        and _safe_path_reference(request["scope_artifact"])
+        and request["agent"] in CANONICAL_AGENTS - {"orchestrator"}
+        and all(isinstance(items, list) and len(items) == len(set(items)) and all(_safe_path_reference(item) for item in items) for items in (request["input_artifacts"], request["required_outputs"]))
+    )
+
+
+def _valid_index_item(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and set(item) == {"id", "status", "references"}
+        and _safe_identifier(item["id"])
+        and _safe_identifier(item["status"])
+        and isinstance(item["references"], list)
+        and len(item["references"]) == len(set(item["references"]))
+        and all(_safe_path_reference(reference) for reference in item["references"])
+    )
+
+
+def _safe_identifier(value: Any) -> bool:
+    return is_safe_identifier(value) and not any(pattern.search(value) for pattern in SECRET_VALUE_PATTERNS)
+
+
+def _safe_path_reference(value: Any) -> bool:
+    return isinstance(value, str) and bool(SAFE_PATH_REFERENCE.fullmatch(value)) and not any(pattern.search(value) for pattern in SECRET_VALUE_PATTERNS)

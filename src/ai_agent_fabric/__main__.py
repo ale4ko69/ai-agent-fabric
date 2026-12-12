@@ -19,6 +19,7 @@ from .maintenance import apply_candidate, candidate_digest, inspect_operation, p
 from .socrates import diagnose
 from .entrypoints import archive_completed_task, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
+from .memory import guard_retry_abandon
 from .socrates import record_guard_failure, record_guard_retry_success, record_harness_signal, resolve_guard, transition_step
 from .project_install import install_project, project_install_preview, restrict_runtime_command
 from .project_update import project_update_preview as project_only_update_preview, project_recovery_preview, update_project_only, repair_project_only, rollback_project_only
@@ -180,6 +181,12 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         retry_success.add_argument("--" + flag, required=True)
     retry_success.add_argument("--home", type=Path, default=default_fabric_home())
     retry_success.add_argument("--json", action="store_true")
+    retry_abandon = socrates_sub.add_parser("guard-retry-abandon", help="Attest an incident decision or abandon one retry")
+    retry_abandon.add_argument("target", type=Path)
+    retry_abandon.add_argument("action", choices=("grant", "decision", "revoke", "apply"))
+    retry_abandon.add_argument("--request", required=True, help="JSON object with action-specific incident and evidence fields")
+    retry_abandon.add_argument("--home", type=Path, default=default_fabric_home())
+    retry_abandon.add_argument("--json", action="store_true")
     socrates_archive = socrates_sub.add_parser("archive", help="Move one completed task package to the recoverable archive")
     socrates_archive.add_argument("target", type=Path)
     socrates_archive.add_argument("--session", required=True)
@@ -617,6 +624,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = record_guard_retry_success(args.target.resolve(), args.session, args.thread_id,
                                             args.idempotency_key, args.guard, args.incident_id,
                                             args.failure_key, args.artifact)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "socrates" and args.socrates_command == "guard-retry-abandon":
+        require_bound_project(args.target, args.home)
+        result = guard_retry_abandon(args.target.resolve(), args.action, json.loads(args.request))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "archive":
         require_bound_project(args.target, args.home)

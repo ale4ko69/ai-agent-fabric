@@ -4,6 +4,7 @@ import json
 import hashlib
 import re
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from .identifiers import is_safe_identifier
@@ -15,7 +16,7 @@ from .task_specs import new_product_context, new_product_mvp_preview, package_pa
 
 SECRET_FIELD_MARKERS = {"token", "password", "secret", "apikey", "authorization", "credential", "privatekey"}
 CANONICAL_AGENTS = {"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance"}
-MEMORY_SCHEMA_VERSION = 15
+MEMORY_SCHEMA_VERSION = 16
 SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 SAFE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 SECRET_VALUE_PATTERNS = (
@@ -80,14 +81,14 @@ CREATE TABLE IF NOT EXISTS guard_failures (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS guard_failures_session_guard ON guard_failures(session_id, guard, taxonomy, incident_id, id);
-CREATE TABLE IF NOT EXISTS guard_incidents_v15 (
+CREATE TABLE IF NOT EXISTS guard_incidents_v16 (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   guard TEXT NOT NULL,
   incident_id TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN ('retrying', 'blocked', 'escalated')),
   PRIMARY KEY(session_id, guard, incident_id)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS guard_incidents_v15_active ON guard_incidents_v15(session_id, guard) WHERE status='retrying';
+CREATE UNIQUE INDEX IF NOT EXISTS guard_incidents_v16_active ON guard_incidents_v16(session_id, guard) WHERE status='retrying';
 CREATE TABLE IF NOT EXISTS guard_outcomes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   idempotency_key TEXT NOT NULL UNIQUE,
@@ -188,14 +189,20 @@ def migrate_connection(connection: sqlite3.Connection, *, migration_timestamp: s
         raise ValueError("Incomplete memory schema statement")
     if prior_version < 15 and connection.execute("SELECT 1 FROM records WHERE kind='guard-retry-succeeded' LIMIT 1").fetchone():
         raise ValueError("Legacy memory contains an untrusted reserved Guard success record")
+    if prior_version < 16 and connection.execute("SELECT 1 FROM records WHERE kind LIKE 'guard-retry-abandon%' LIMIT 1").fetchone():
+        raise ValueError("Legacy memory contains an untrusted reserved Guard abandonment record")
     legacy_incidents = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()
-    if legacy_incidents is not None and legacy_incidents["type"] == "table":
-        connection.execute("INSERT INTO guard_incidents_v15 SELECT session_id, guard, incident_id, status FROM guard_incidents")
+    v15 = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents_v15'").fetchone()
+    if v15 is not None and v15["type"] == "table":
+        connection.execute("INSERT INTO guard_incidents_v16 SELECT session_id, guard, incident_id, status FROM guard_incidents_v15")
+        if legacy_incidents is not None and legacy_incidents["type"] == "view":
+            connection.execute("DROP VIEW guard_incidents")
+        connection.execute("DROP TABLE guard_incidents_v15")
+    elif legacy_incidents is not None and legacy_incidents["type"] == "table":
+        connection.execute("INSERT INTO guard_incidents_v16 SELECT session_id, guard, incident_id, status FROM guard_incidents")
         connection.execute("DROP TABLE guard_incidents")
-    # A view intentionally prevents legacy runtimes from silently recreating the
-    # old table: their schema check requires a table and their initializer cannot
-    # create its legacy index on a view.  Preserve it throughout later migrations.
-    connection.execute("CREATE VIEW IF NOT EXISTS guard_incidents AS SELECT session_id, guard, incident_id, status FROM guard_incidents_v15")
+    connection.execute("CREATE VIEW IF NOT EXISTS guard_incidents_v15 AS SELECT session_id, guard, incident_id, status FROM guard_incidents_v16")
+    connection.execute("CREATE VIEW IF NOT EXISTS guard_incidents AS SELECT session_id, guard, incident_id, status FROM guard_incidents_v16")
     columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
     if "request_id" not in columns:
         connection.execute("ALTER TABLE result_outbox ADD COLUMN request_id TEXT")
@@ -248,7 +255,7 @@ def initialize(project_root: Path) -> Path:
         with connection:
             # SQLite does not implicitly begin a transaction for DDL; acquire one
             # before any migration statement so failure restores the old schema.
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN EXCLUSIVE")
             migrate_connection(connection)
     finally:
         connection.close()
@@ -336,8 +343,11 @@ def _require_current_schema_connection(connection: sqlite3.Connection) -> None:
     legacy = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()
     if legacy is None or legacy["type"] != "view":
         raise ValueError("Guard compatibility barrier is missing; manual recovery required")
+    legacy_v15 = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents_v15'").fetchone()
+    if legacy_v15 is None or legacy_v15["type"] != "view":
+        raise ValueError("Guard v15 compatibility barrier is missing; manual recovery required")
     tables = {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    required_tables = {"sessions", "records", "delegation_requests", "result_outbox", "guard_failures", "guard_incidents_v15", "guard_outcomes", "task_lifecycles", "task_steps", "guard_trace_outbox", "socrates_chats",
+    required_tables = {"sessions", "records", "delegation_requests", "result_outbox", "guard_failures", "guard_incidents_v16", "guard_outcomes", "task_lifecycles", "task_steps", "guard_trace_outbox", "socrates_chats",
                        "project_journal", "journal_output_baselines", "journal_contribution_proofs"}
     if not required_tables.issubset(tables):
         raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
@@ -752,8 +762,8 @@ def record(project_root: Path, session_id: str, kind: str, actor: str, summary: 
         raise ValueError("only the orchestrator may persist records with safe identifiers, summary, and object evidence")
     if kind == "new-product-mvp-approved":
         raise ValueError("MVP owner approval must use the claimed Socrates attestation operation")
-    if kind == "guard-retry-succeeded":
-        raise ValueError("Guard retry success must use its claimed Socrates transition")
+    if kind == "guard-retry-succeeded" or kind.startswith("guard-retry-abandon"):
+        raise ValueError("Guard retry transitions must use the claimed Socrates operation")
     _reject_secret_fields({"summary": summary, "evidence": evidence})
     connection = connect(project_root, create=False)
     try:
@@ -1086,6 +1096,32 @@ def _guard_retry_success_records(connection: sqlite3.Connection) -> list[dict[st
     return result
 
 
+def _guard_abandon_records(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Read strictly shaped, reserved abandonment tombstones."""
+    expected = {"session_id", "thread_id", "idempotency_key", "guard", "incident_id", "failure_key", "grant_id", "grant_sha256", "decision_id", "decision_sha256", "evidence_artifact", "evidence_sha256"}
+    found = []
+    keys = set()
+    incidents = set()
+    for row in connection.execute("SELECT session_id, evidence_json FROM records WHERE kind='guard-retry-abandoned'"):
+        try:
+            value = json.loads(row["evidence_json"])
+            valid = (isinstance(value, dict) and set(value) == expected and value["session_id"] == row["session_id"]
+                     and all(_safe_identifier(value[k]) for k in ("session_id", "thread_id", "idempotency_key", "guard", "incident_id", "failure_key", "grant_id", "decision_id"))
+                     and _safe_path_reference(value["evidence_artifact"])
+                     and all(isinstance(value[k], str) and re.fullmatch(r"[0-9a-f]{64}", value[k]) for k in ("evidence_sha256", "grant_sha256", "decision_sha256")))
+            key = value["idempotency_key"]
+            incident = (value["session_id"], value["guard"], value["incident_id"])
+            valid = valid and key not in keys and incident not in incidents
+        except (TypeError, ValueError, KeyError):
+            valid = False
+        if not valid:
+            raise ValueError("Malformed Guard abandonment record; manual recovery required")
+        keys.add(key)
+        incidents.add(incident)
+        found.append(value)
+    return found
+
+
 def _persist_guard_failure(
     project_root: Path,
     session_id: str,
@@ -1135,14 +1171,17 @@ def _persist_guard_failure(
             for completed in _guard_retry_success_records(connection):
                 if (completed["session_id"], completed["guard"], completed["incident_id"]) == (session_id, guard, incident_id):
                     raise ValueError("a completed Guard incident id cannot be reused")
+            for abandoned in _guard_abandon_records(connection):
+                if (abandoned["session_id"], abandoned["guard"], abandoned["incident_id"]) == (session_id, guard, incident_id):
+                    raise ValueError("an abandoned Guard incident id cannot be reused")
             previous_incident = connection.execute(
-                "SELECT status FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=?",
+                "SELECT status FROM guard_incidents_v16 WHERE session_id=? AND guard=? AND incident_id=?",
                 (session_id, guard, incident_id),
             ).fetchone()
             if previous_incident is not None and previous_incident["status"] != "retrying":
                 raise ValueError("a terminal Guard incident id cannot be reused")
             active_incident = connection.execute(
-                "SELECT incident_id FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND status='retrying'",
+                "SELECT incident_id FROM guard_incidents_v16 WHERE session_id=? AND guard=? AND status='retrying'",
                 (session_id, guard),
             ).fetchone()
             if active_incident is not None and active_incident["incident_id"] != incident_id:
@@ -1166,7 +1205,7 @@ def _persist_guard_failure(
                 (outcome_key, idempotency_key, session_id, guard, outcome, attempt, evidence_artifact),
             )
             connection.execute(
-                "INSERT INTO guard_incidents_v15(session_id, guard, incident_id, status) VALUES (?, ?, ?, ?) "
+                "INSERT INTO guard_incidents_v16(session_id, guard, incident_id, status) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(session_id, guard, incident_id) DO UPDATE SET status=excluded.status",
                 (session_id, guard, incident_id, status),
             )
@@ -1234,8 +1273,11 @@ def record_guard_retry_success(
                     return {"created": False, **previous}
                 if (previous["session_id"], previous["guard"], previous["incident_id"]) == (session_id, guard, incident_id):
                     raise ValueError("Guard retry incident is already completed")
+            for abandoned in _guard_abandon_records(connection):
+                if (abandoned["session_id"], abandoned["guard"], abandoned["incident_id"]) == (session_id, guard, incident_id):
+                    raise ValueError("an abandoned Guard incident cannot be marked successful")
             incident = connection.execute(
-                "SELECT status FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=?",
+                "SELECT status FROM guard_incidents_v16 WHERE session_id=? AND guard=? AND incident_id=?",
                 (session_id, guard, incident_id),
             ).fetchone()
             if incident is None or incident["status"] != "retrying":
@@ -1257,13 +1299,150 @@ def record_guard_retry_success(
                 (session_id, json.dumps(evidence, ensure_ascii=False, sort_keys=True)),
             )
             removed = connection.execute(
-                "DELETE FROM guard_incidents_v15 WHERE session_id=? AND guard=? AND incident_id=? AND status='retrying'",
+                "DELETE FROM guard_incidents_v16 WHERE session_id=? AND guard=? AND incident_id=? AND status='retrying'",
                 (session_id, guard, incident_id),
             )
             if removed.rowcount != 1:
                 raise ValueError("Guard retry lock changed before completion")
             connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
         return {"created": True, **evidence}
+    finally:
+        connection.close()
+
+
+def guard_retry_abandon(project_root: Path, action: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Attest incident-specific direction or atomically abandon its retry.
+
+    Attestations are assertions of observed chat messages, not authentication.
+    """
+    common = {"session_id", "thread_id", "guard", "incident_id", "failure_key", "evidence_artifact", "evidence_sha256"}
+    fields = {
+        "grant": common | {"grant_id", "owner_chat_reference", "root_chat_reference", "issued_at", "expires_at"},
+        "decision": common | {"decision_id", "grant_id", "grant_sha256", "root_chat_reference", "issued_at", "expires_at"},
+        "revoke": common | {"event_id", "grant_id", "owner_chat_reference"},
+        "apply": common | {"idempotency_key", "grant_id", "grant_sha256", "decision_id", "decision_sha256"},
+    }
+    if action not in fields or not isinstance(data, dict) or set(data) != fields[action]:
+        raise ValueError("Invalid abandonment action fields")
+    hash_fields = {"grant_sha256", "decision_sha256", "evidence_sha256"}
+    time_fields = {"issued_at", "expires_at"}
+    for key, value in data.items():
+        if key in hash_fields:
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError("Invalid decision digest")
+        elif key not in time_fields and key != "evidence_artifact" and not _safe_identifier(value):
+            raise ValueError("Invalid abandonment identifier")
+    if not _safe_path_reference(data["evidence_artifact"]):
+        raise ValueError("Invalid evidence path")
+    root = project_root.resolve()
+    def evidence_digest(path: str) -> str:
+        if not _safe_path_reference(path):
+            raise ValueError("Invalid evidence path")
+        artifact = (root / path).resolve()
+        if not artifact.is_file() or root not in artifact.parents:
+            raise ValueError("Abandonment evidence must exist below project root")
+        return hashlib.sha256(artifact.read_bytes()).hexdigest()
+    def digest(value: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    def moment(value: str) -> datetime:
+        try:
+            if not isinstance(value, str) or not value.endswith("Z"):
+                raise ValueError()
+            parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+            if parsed.utcoffset() != timedelta(0):
+                raise ValueError()
+            return parsed
+        except (ValueError, TypeError):
+            raise ValueError("Invalid UTC time") from None
+    payload = dict(data)
+    _reject_secret_fields(payload)
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if data["evidence_sha256"] != evidence_digest(data["evidence_artifact"]):
+                raise ValueError("Abandonment evidence digest does not match")
+            chat = connection.execute("SELECT thread_id, status FROM socrates_chats WHERE session_id=?", (data["session_id"],)).fetchone()
+            if chat is None or chat["status"] != "claimed" or chat["thread_id"] != data["thread_id"]:
+                raise PermissionError("Abandonment requires the claimed Socrates chat")
+            kinds = {"grant": "guard-retry-abandon-grant", "decision": "guard-retry-abandon-decision", "revoke": "guard-retry-abandon-revoke", "apply": "guard-retry-abandoned"}
+            id_fields = {"grant": "grant_id", "decision": "decision_id", "revoke": "event_id", "apply": "idempotency_key"}
+            records = {key: [] for key in kinds}
+            for key, kind in kinds.items():
+                for row in connection.execute("SELECT session_id,evidence_json FROM records WHERE kind=?", (kind,)):
+                    try:
+                        record = json.loads(row["evidence_json"])
+                        expected = fields[key] | {"evidence_sha256"}
+                        if not isinstance(record, dict) or set(record) != expected or record["session_id"] != row["session_id"]:
+                            raise ValueError()
+                        if not all(isinstance(record[k], str) and re.fullmatch(r"[0-9a-f]{64}", record[k]) for k in (hash_fields & set(record)) | {"evidence_sha256"}):
+                            raise ValueError()
+                        if not _safe_path_reference(record["evidence_artifact"]) or not all(_safe_identifier(v) for k,v in record.items() if k not in hash_fields | time_fields | {"evidence_artifact", "evidence_sha256"}):
+                            raise ValueError()
+                        if any(existing[id_fields[key]] == record[id_fields[key]] for existing in records[key]):
+                            raise ValueError()
+                        records[key].append(record)
+                    except (ValueError, TypeError, KeyError):
+                        raise ValueError("Malformed reserved Guard abandonment record") from None
+            for previous in records[action]:
+                if previous[id_fields[action]] == data[id_fields[action]]:
+                    if previous != payload:
+                        raise ValueError("Abandonment id conflicts with existing record")
+                    return {"created": False, "sha256": digest(previous), **previous}
+            now = datetime.now(timezone.utc)
+            if action in {"grant", "decision"}:
+                issued, expires = moment(data["issued_at"]), moment(data["expires_at"])
+                if issued > now or expires <= now or expires <= issued or expires - issued > timedelta(days=7 if action == "grant" else 1):
+                    raise ValueError("Abandonment authority is expired or invalid")
+            if action == "grant":
+                for previous in records["grant"]:
+                    same_incident = all(previous[k] == data[k] for k in ("session_id", "guard", "incident_id"))
+                    revoked = any(r["grant_id"] == previous["grant_id"] for r in records["revoke"])
+                    if same_incident and not revoked and moment(previous["expires_at"]) > now:
+                        raise ValueError("An active grant already exists for this incident")
+            grant = None
+            if action != "grant":
+                matches = [r for r in records["grant"] if r["grant_id"] == data["grant_id"]]
+                if len(matches) != 1:
+                    raise ValueError("Unknown abandonment grant")
+                grant = matches[0]
+                if any(grant[k] != data[k] for k in ("session_id", "thread_id", "guard", "incident_id", "failure_key")):
+                    raise ValueError("Grant incident scope does not match")
+                if action != "revoke" and (digest(grant) != data["grant_sha256"] or evidence_digest(grant["evidence_artifact"]) != grant["evidence_sha256"] or moment(grant["issued_at"]) > now or moment(grant["expires_at"]) <= now or any(r["grant_id"] == grant["grant_id"] for r in records["revoke"])):
+                    raise ValueError("Grant is changed, expired, revoked or mismatched")
+                if action == "revoke" and grant["owner_chat_reference"] != data["owner_chat_reference"]:
+                    raise ValueError("Revocation owner does not match grant")
+            if action == "decision":
+                if data["decision_id"] == data["grant_id"]:
+                    raise ValueError("Decision id must differ from grant id")
+                if data["root_chat_reference"] != grant["root_chat_reference"] or moment(data["issued_at"]) < moment(grant["issued_at"]) or moment(data["expires_at"]) > moment(grant["expires_at"]) or data["evidence_artifact"] == grant["evidence_artifact"]:
+                    raise ValueError("Decision does not match grant")
+            if action == "apply":
+                matches = [r for r in records["decision"] if r["decision_id"] == data["decision_id"]]
+                if len(matches) != 1:
+                    raise ValueError("Unknown abandonment decision")
+                decision = matches[0]
+                if (digest(decision) != data["decision_sha256"] or decision["grant_id"] != data["grant_id"] or decision["grant_sha256"] != data["grant_sha256"] or decision["root_chat_reference"] != grant["root_chat_reference"] or any(decision[k] != data[k] for k in ("session_id", "thread_id", "guard", "incident_id", "failure_key")) or moment(decision["issued_at"]) > now or moment(decision["expires_at"]) <= now or moment(decision["expires_at"]) > moment(grant["expires_at"]) or evidence_digest(decision["evidence_artifact"]) != decision["evidence_sha256"]):
+                    raise ValueError("Decision is changed, expired or mismatched")
+                for previous in _guard_abandon_records(connection):
+                    if (previous["session_id"], previous["guard"], previous["incident_id"]) == (data["session_id"], data["guard"], data["incident_id"]):
+                        raise ValueError("Incident already abandoned")
+                for previous in _guard_retry_success_records(connection):
+                    if (previous["session_id"], previous["guard"], previous["incident_id"]) == (data["session_id"], data["guard"], data["incident_id"]):
+                        raise ValueError("Incident already succeeded")
+                incident = connection.execute("SELECT status FROM guard_incidents_v16 WHERE session_id=? AND guard=? AND incident_id=?", (data["session_id"], data["guard"], data["incident_id"])).fetchone()
+                history = connection.execute("SELECT f.idempotency_key,f.status,f.taxonomy,f.policy,f.evidence_artifact,o.outcome FROM guard_failures f LEFT JOIN guard_outcomes o ON o.failure_key=f.idempotency_key WHERE f.session_id=? AND f.guard=? AND f.incident_id=? ORDER BY f.id", (data["session_id"], data["guard"], data["incident_id"])).fetchall()
+                if incident is None or incident["status"] != "retrying" or not history or history[-1]["idempotency_key"] != data["failure_key"] or any(r["status"] != "retrying" or r["outcome"] != "retry" for r in history) or len({(r["taxonomy"],r["policy"]) for r in history}) != 1:
+                    raise ValueError("Incident has no unambiguous latest retry")
+                if data["evidence_artifact"] in {r["evidence_artifact"] for r in history} | {grant["evidence_artifact"], decision["evidence_artifact"]}:
+                    raise ValueError("Abandonment execution evidence must be fresh")
+            connection.execute("INSERT INTO records(session_id,kind,actor,summary,evidence_json) VALUES (?,?,'orchestrator',?,?)", (data["session_id"], kinds[action], kinds[action], json.dumps(payload, sort_keys=True, ensure_ascii=False)))
+            if action == "apply":
+                removed = connection.execute("DELETE FROM guard_incidents_v16 WHERE session_id=? AND guard=? AND incident_id=? AND status='retrying'", (data["session_id"], data["guard"], data["incident_id"]))
+                if removed.rowcount != 1:
+                    raise ValueError("Incident lock changed")
+        return {"created": True, "sha256": digest(payload), **payload}
     finally:
         connection.close()
 
