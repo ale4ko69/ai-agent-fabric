@@ -119,10 +119,30 @@ the old pinned launcher cannot perform the update:
 ```bash
 python -I -S -B scripts/run-fabric.py project update <target> --source . --preview --json
 python -I -S -B scripts/run-fabric.py project update <target> --source . --apply --expected-preview-sha256 <preview_sha256> --offline-confirmed --json
+python -I -S -B scripts/run-fabric.py project update-many <target> <target> --source . --preview --json
+python -I -S -B scripts/run-fabric.py project update-many <target> <target> --source . --apply --offline-confirmed --json
 python -I -S -B scripts/run-fabric.py project recover <target> --source . --preview --json
 python -I -S -B scripts/run-fabric.py project recover <target> --source . --repair --expected-preview-sha256 <preview_sha256> --offline-confirmed --json
 python -I -S -B scripts/run-fabric.py project recover <target> --source . --rollback --expected-preview-sha256 <preview_sha256> --offline-confirmed --json
 ```
+
+`update-many` reviews the aggregate preview interactively and applies projects in order;
+it stops on a blocked preview, changed unreviewed state or failure and reports remaining
+targets. It does not stop clients or prevent them restarting. `--offline-confirmed` is
+the operator's assertion that a maintenance window covering every affected worktree is
+already in force and remains in force through update and any recovery. The command does
+not accept a digest as a substitute for an explicit preview decision, and noninteractive
+agent approval is not supported. Shared Git exclusions may still block a preview.
+
+A client with a supported persistent terminal can keep the same `--apply` invocation
+open while an authorized agent presents its exact displayed preview to the authorized
+reviewer. Only after an explicit decision on that preview may the agent enter `yes`
+into that terminal. This is an agent assertion based on the observed decision, not
+authenticated proof of the reviewer's identity or a human terminal confirmation. The
+task's plan approval is not approval of an update preview. A changed preview requires
+a new decision. Terminal access does not stop consumers or establish an offline window.
+For supported client-host observations and narrowly scoped automation pauses, see
+[the project-update host protocol](project-update-host-protocol.md).
 
 Review the exact preview and maintain a fully offline project throughout update or
 recovery. The recovery preview requires the same trusted source; rollback is only

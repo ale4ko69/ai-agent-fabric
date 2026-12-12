@@ -10,7 +10,7 @@ import sys
 
 
 PROJECT_BOOTSTRAP = sys.argv[1:2] == ["project"] and sys.argv[2:3] in (
-    ["install"], ["git-cleanup"], ["update"], ["recover"],
+    ["install"], ["git-cleanup"], ["update"], ["update-many"], ["recover"],
     ["codex-migrate"], ["codex-migration-recover"],
 )
 if PROJECT_BOOTSTRAP:
