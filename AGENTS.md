@@ -48,3 +48,5 @@ under the same name on GitHub with upstream tracking. Deliver reviewed changes
 through a pull request to `main`. After merging, synchronize local `main`,
 verify the worktree is clean, and remove merged local task branches. Ask the
 owner before using additional publication branches for a staged migration.
+
+Name GitHub releases `AI Agent Fabric <version>`; keep the version tag separate.

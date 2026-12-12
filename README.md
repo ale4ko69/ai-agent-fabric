@@ -1,5 +1,7 @@
 # AI Agent Fabric
 
+<img src="docs/images/project-logo.png" alt="AI Agent Fabric logo" width="160">
+
 Portable, project-local infrastructure for AI-agent teams. It provides a versioned
 user-level or explicitly project-only runtime with shared roles, durable task state, bounded delegation, and
 evidence-based workflow gates. Every target repository binds to one Fabric release and
@@ -51,13 +53,14 @@ python -I -S -B /path/to/project/.agent-fabric/runtime/bin/ai-agent-fabric.py pr
 python -I -S -B /path/to/project/.agent-fabric/runtime/bin/ai-agent-fabric.py project codex-status /path/to/project --json
 ```
 
-This creates three relative directory links. `.codex/agents` exposes the eight
-persona TOML files, and two entries under `.agents/skills` expose project entry and
-New Product. Any existing `.codex` entry blocks installation. Existing unrelated
-project skills are preserved. Review any Git-local exclusions in the adapter preview.
+This installs eight persona TOML files under `.codex/agents` and two relative
+skill links under `.agents/skills` for project entry and New Product. Existing Codex
+configuration and unrelated agents and skills are preserved; a conflicting persona
+file is backed up before replacement. Review backups and Git-local exclusions in the
+adapter preview. See [adapter installation and recovery](docs/global-distribution.md#optional-project-adapter-stage).
 
-`file_installation: installed` means only that the native links are observable on the
-filesystem. **Desktop discovery and claim/restore are unverified.** Root transfers a
+`file_installation: installed` means only that the adapter files and links are observable
+on the filesystem. **Desktop discovery and claim/restore are unverified.** Root transfers a
 task manually to a real separate Socrates chat; only that chat may claim with its real
 Desktop thread ID. If identity or reopening is unavailable, stop—do not invent an ID,
 call a fictitious Desktop API or substitute native subagents.
@@ -324,6 +327,7 @@ launcher exposes these command groups:
 | Need | Command | What it does |
 | --- | --- | --- |
 | Inspect a project | `project status <project> --json` | Read-only binding and release status. |
+| Observe tasks | `observe <project> <task-id>... --json` | Read durable task snapshots; reconcile them with client chat state. |
 | Enter work | `work <project> [task-id] --json` | Read-only router: returns a restore, new-task intake or task-selection route. |
 | Start a task | `start <project> --title "..." --type planned --json` | Preview by default; `--apply` creates the package and a pending separate-Socrates-chat claim. |
 | Choose or restore task context | `restore <project> [number\|title\|task-id] --json` | Without a selection, shows numbered active tasks. A number, exact title, or id restores the selected task. |
@@ -525,6 +529,9 @@ right-hand path: a correction is retrospective input, never automatic Guard exec
 See [Guards](docs/guards.md).
 
 ## Current status
+
+This source tree declares version 0.1.36; a bound project may use a different pinned
+release. Run `project context <project> --json` to inspect its version.
 
 The core adaptation and Windows/Git-Bash validation are recorded in this repository.
 WSL, native Linux, and unavailable client-delivery variants remain explicit unverified
