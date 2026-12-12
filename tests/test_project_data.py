@@ -51,9 +51,29 @@ class ProjectDataTest(unittest.TestCase):
                 self.assertIsNone(source["data"])
         self.assertEqual(result["sources"]["tasks"]["data"], [{"id": "first-task", "title": "First task", "work_class": "planned"}])
         self.assertEqual(result["sources"]["harness"]["data"]["snapshot_sha256"], hashlib.sha256(b"").hexdigest())
+        self.assertEqual(result["sources"]["harness"]["data"]["signals"], [])
+        self.assertEqual(result["sources"]["harness"]["data"]["signal_count"], 0)
         self.assertEqual(result["sources"]["health"]["status"], "unsupported")
         for name in ("lifecycle", "guards"):
             self.assertEqual(result["sources"][name]["status"], "unavailable" if os.name == "nt" else "unsupported")
+
+    def test_harness_signals_are_bounded_and_malformed_fails_closed(self):
+        project = self.install("signals")
+        path = project / ".agent-fabric/harness/signals.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        signal = {"at": "2026-01-01T00:00:00Z", "category": "instruction-missed", "task_id": None, "artifact": None}
+        # Use the project's actual category registry to avoid inventing values.
+        from ai_agent_fabric.harness import RETROSPECTIVE_SIGNAL_CATEGORIES
+        signal["category"] = sorted(RETROSPECTIVE_SIGNAL_CATEGORIES)[0]
+        path.write_text((json.dumps(signal) + "\n") * 101, encoding="utf-8")
+        result = project_data.project_data(project)["sources"]["harness"]
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["data"]["signal_count"], 101)
+        self.assertEqual(result["data"]["signals"], [signal] * 100)
+        path.write_text('{bad}\n', encoding="utf-8")
+        result = project_data.project_data(project)["sources"]["harness"]
+        self.assertEqual(result["status"], "error")
+        self.assertIsNone(result["data"])
 
     def test_isolation_and_no_writes(self):
         a, b = self.install("a"), self.install("b")

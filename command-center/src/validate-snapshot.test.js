@@ -16,6 +16,19 @@ test('accepts supported empty data and unsupported sources', () => {
   s.sources.lifecycle=source([]);
   assert.equal(validSnapshot(s), true);
 });
+test('accepts bounded signal data and rejects malformed signal snapshots', () => {
+  const s=snapshot(), harness={snapshot_start:0,snapshot_end:10,snapshot_sha256:'a'.repeat(64),generated_at:'2026-01-01T00:00:00Z'};
+  s.sources.harness=source(harness);
+  assert.equal(validSnapshot(s), true); // Earlier snapshot version lacks signal fields.
+  harness.signals=[{at:'2026-01-01T00:00:00Z',category:'correction',task_id:null,artifact:null}];
+  harness.signal_count=1;
+  assert.equal(validSnapshot(s), true);
+  harness.signal_count=0;
+  assert.equal(validSnapshot(s), false);
+  harness.signal_count=1;
+  harness.signals[0].artifact={};
+  assert.equal(validSnapshot(s), false);
+});
 test('export age uses strict 24 hour boundary and rejects future or invalid clocks', () => {
   const epoch=Date.parse('2026-01-01T00:00:00Z'), value='2026-01-01T00:00:00Z';
   assert.equal(exportFreshness(value, epoch+86400000-1).state, 'fresh');

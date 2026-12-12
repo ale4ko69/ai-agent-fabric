@@ -194,6 +194,7 @@ def project_data(project_root: Path, fabric_home: Path | None = None) -> dict[st
         sources["harness"] = _source("available", {
             "snapshot_start": window["start_offset"], "snapshot_end": window["end_offset"],
             "snapshot_sha256": window["sha256"], "generated_at": snapshot["generated_at"],
+            "signals": snapshot["signals"][:100], "signal_count": len(snapshot["signals"]),
         })
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
         sources["harness"] = _source("error", reason="harness_invalid")
