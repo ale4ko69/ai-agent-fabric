@@ -16,7 +16,7 @@ from unittest import mock
 
 from ai_agent_fabric.__main__ import main
 from ai_agent_fabric.distribution import install_release, onboard_project
-from ai_agent_fabric.entrypoints import archive_completed_task, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
+from ai_agent_fabric.entrypoints import archive_completed_task, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from ai_agent_fabric.harness import flush_guard_traces, record_checkpoint
 from ai_agent_fabric.memory import MEMORY_SCHEMA_VERSION, acknowledge_result, attest_new_product_mvp_approval, claim_socrates_chat, initialize, migrate_connection, mark_request_dispatched, pending_requests, record, submit_request, submit_result
 from ai_agent_fabric.project_update import _exclusive_memory, _memory_logical_digest, _memory_state
@@ -41,6 +41,50 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.directory.cleanup()
 
+    def _assert_observe_continuation(self, task_id: str, kind: str) -> None:
+        database = self.project / ".agent-fabric/memory.db"
+        before = database.read_bytes()
+        first = observe_tasks(self.project, [task_id])["tasks"][0]
+        second = observe_tasks(self.project, [task_id])["tasks"][0]
+        self.assertEqual(first, second)
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(first["lifecycle"]["continuation"]["kind"], kind)
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_observe_reads_multiple_tasks_and_isolates_errors_without_writes(self) -> None:
+        start_task(self.project, "One task", "planned")
+        start_task(self.project, "Two task", "planned")
+        claim_socrates_chat(self.project, "one-task", "chat-one")
+        db = self.project / ".agent-fabric/memory.db"
+        before = db.read_bytes()
+        result = observe_tasks(self.project, ["one-task", "missing-task", "two-task"])
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(result["observer"], "inactive")
+        self.assertEqual(result["client_status"], "unknown")
+        one, missing, two = result["tasks"]
+        self.assertEqual((one["status"], one["thread_id"], one["binding_status"]), ("ok", "chat-one", "claimed"))
+        self.assertEqual(missing["status"], "error")
+        self.assertEqual((two["thread_id"], two["binding_status"]), (None, "unavailable"))
+        self.assertEqual(two["lifecycle"]["continuation"]["kind"], "await-socrates-claim")
+
+    def test_observe_reports_duplicate_binding_conflict(self) -> None:
+        def snapshot(_root, task_id):
+            return {"task": {"id": task_id}, "memory": {"lifecycle": {"status": "active"},
+                    "socrates_chat": {"status": "claimed", "thread_id": "shared-chat"}}}
+        # The normal database rejects duplicate bindings; model inconsistent input
+        # explicitly so observation still fails closed if external state is damaged.
+        with mock.patch("ai_agent_fabric.entrypoints.restore_task", side_effect=snapshot):
+            result = observe_tasks(self.project, ["one-task", "two-task", "one-task"])
+        self.assertEqual([item["binding_status"] for item in result["tasks"]], ["conflict"] * 3)
+
+    def test_observe_is_allowed_by_cli_and_rejects_no_task_ids(self) -> None:
+        start_task(self.project, "One task", "planned")
+        with mock.patch.object(sys, "argv", ["ai-agent-fabric", "observe", str(self.project), "one-task", "--home", str(self.home), "--json"]), redirect_stdout(io.StringIO()) as output:
+            main()
+        self.assertEqual(json.loads(output.getvalue())["tasks"][0]["task_id"], "one-task")
+        with self.assertRaises(ValueError):
+            observe_tasks(self.project, [])
+
     def test_legacy_approval_wait_is_read_only_and_rechecks_grant_and_readiness(self) -> None:
         result = start_task(self.project, "Delegated feature", "planned")
         task = result["task_id"]
@@ -53,6 +97,7 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
             transition_step(self.project, task, step, "done", evidence, "reviewed")
         state = restore_task(self.project, task)["memory"]["lifecycle"]
         self.assertEqual(state["continuation"]["reason"], "owner-approval-required")
+        self._assert_observe_continuation(task, "await-owner-approval")
         grant = attest_root_delegation(self.project, task, "owner-chat", "root-chat")
         db = self.project / ".agent-fabric/memory.db"
         before = db.read_bytes()
@@ -60,6 +105,7 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
         self.assertEqual(db.read_bytes(), before)
         self.assertEqual(state["status"], "awaiting-owner-approval")
         self.assertEqual(state["continuation"]["reason"], "root-approval-required")
+        self._assert_observe_continuation(task, "await-root-approval")
         with self.assertRaisesRegex(ValueError, "current approval"):
             transition_step(self.project, task, "human-approval", "done", evidence, "not proof")
         verdict_path = package / "kepler.json"
@@ -1581,6 +1627,7 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
             self.project, task_id, "blocked-check", "incident", "checkpoint", guard_artifact, self.home,
         )
         self.assertEqual(guard["status"], "blocked")
+        self._assert_observe_continuation(task_id, "blocked")
         for step in workflow_steps("small-bug"):
             artifact = f"{package}/evidence/{step}.md"
             (self.project / artifact).write_text(step, encoding="utf-8")
@@ -1609,6 +1656,7 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
                 f"docs/specs/active/example-task/evidence/command-{attempt}.md", self.home,
             )
         self.assertEqual(result["status"], "escalated")
+        self._assert_observe_continuation("example-task", "escalated")
         resolution = evidence_root / "command-resolved.md"
         resolution.write_text("# Cause resolved\n", encoding="utf-8")
 
@@ -1639,7 +1687,15 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
                 f"docs/specs/active/example-task/evidence/{step}.md", f"{step}-complete",
             )
 
+        self._assert_observe_continuation("example-task", "completed")
         archived = archive_completed_task(self.project, "example-task", "delivery-complete")
+        self._assert_observe_continuation("example-task", "archived")
+
+        # A duplicate package is ambiguous even if the memory record is complete.
+        active = self.project / "docs/specs/active/example-task"
+        active.mkdir(parents=True)
+        self.assertEqual(observe_tasks(self.project, ["example-task"])["tasks"][0]["status"], "error")
+        active.rmdir()
 
         self.assertEqual(archived["status"], "archived")
         self.assertFalse((self.project / "docs/specs/active/example-task").exists())

@@ -142,6 +142,7 @@ preview cleanup again if a subsequent adapter installation adds links. See the
 | `work <project> [task-id]` | Requires a bound project; routes without creating a task. | Choose a task or prepare `start`. |
 | `start <project> --title <title> --type <class>` | Bound project; preview by default, `--apply` creates task state. | Create or reopen the requested Socrates chat. |
 | `restore <project> [selection]` | Bound project; no selection lists tasks, selection restores durable context. It runs no project command. | Reopen the returned Socrates chat. |
+| `observe <project> <task-id>...` | Reads independent active or archived durable snapshots, identifies missing or conflicting bindings or packages, and isolates task errors. | Reconcile with supported client observation; this is not a background watcher. |
 | `recover-unicode-package <project> <source>` | Existing legacy package; preview by default, `--apply` migrates its local identity and lifecycle. | Claim the returned chat. |
 
 Examples:

@@ -21,7 +21,8 @@ the user explicitly confirms that preview:
 
 `--apply` creates the package and returns a `socrates_chat_request`; it does **not**
 claim that Socrates is running. Root must create a separate Codex chat with the returned
-`chat_title`, pass it the task id and the created chat thread id, and stop task work.
+`chat_title`, pass it the task id and the created chat thread id, and leave task
+implementation to that chat. Root remains responsible for observing it.
 Only that chat may run the returned `socrates_activation` command and become Socrates.
 
 In Codex, use `create_thread` for that separate local project chat. Its initial prompt
@@ -32,12 +33,13 @@ create role-labelled specialist chats from Root. Socrates creates specialists on
 inside its own task chat.
 
 Do not introduce Root as Socrates. The separate Socrates chat owns all task planning,
-delegation, implementation decisions, durable memory, Guard failures, Harness signals,
-and user communication for the task.
+delegation, implementation decisions, durable memory, Guard failures and Harness signals.
+Root is the owner's point of contact and follows the bounded observation protocol in
+the pinned release's `docs/workflow.md#root-observation-and-communication`.
 
-If `start`, separate-chat creation, or activation-packet delivery fails, stop project
-work. Report the failure and use only the explicit Fabric recovery path when applicable;
-Root must not implement the requested task.
+If `start`, separate-chat creation, or activation-packet delivery fails, report the
+failure and use the explicit Fabric recovery path when applicable. Root must not
+implement the requested task and continues observing other delegated tasks.
 
 Choose `planned` for a feature, an understood bug requiring investigation, or a
 feature rework. It creates the spec, research, plan, Kepler verdict, and human

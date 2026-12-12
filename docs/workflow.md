@@ -12,7 +12,7 @@ User-level client bootstrap        Project-only pinned launcher
                               Root previews start or restores
                                       |
                   +-------------------+-------------------+
-            Supported client handoff           Project-only manual transfer
+            Supported client handoff           Project-only explicit transfer
                   |                                       |
                   +--------> separate Socrates chat <-----+
                                       |
@@ -56,9 +56,9 @@ User-level client bootstrap        Project-only pinned launcher
 Preview a new task with `start`. After the owner confirms the preview,
 `start --apply` prepares the package and returns a `socrates_chat_request` for
 a separate chat. With the Codex plugin, Root uses its supported client handoff.
-With the project-only Codex adapter, follow the pinned project-entry skill and ask
-the owner to create a separate real Desktop project chat or reopen the exact saved
-chat. Transfer the task id, pinned context, Socrates profile, task package and
+With the project-only Codex adapter, follow the pinned project-entry skill and use
+supported client capabilities, within owner authorization, to create a real Desktop
+project chat or reopen the exact saved chat. Transfer the task id, pinned context, Socrates profile, task package and
 activation packet. File installation and visible links establish only filesystem
 state. Desktop skill discovery and claim/restore need evidence from the actual
 client.
@@ -71,6 +71,40 @@ the exact bound chat to continue; preserve its claim and progress.
 Socrates records checklist transitions with evidence for completed steps and a
 reason and evidence for skipped steps. Discovery records findings, conflicts,
 confidence and open questions before planning or implementation.
+
+## Root observation and communication
+
+Root is the owner's point of contact and follows every delegated task; do not
+ask the owner to monitor Socrates chats. Root may observe and relay decisions
+but may not claim, plan, delegate to specialists, implement, or write task memory.
+Socrates visibly reports significant progress, questions, stops, exact decision
+previews and completion in its own chat, with reason and next action. Root makes
+decisions only within the owner's actual task-scoped authority and relays only
+necessary owner actions. Do not request authorization already granted in the session.
+
+For explicit task IDs, `observe <project> <task-id>... --json` provides independent
+read-only durable snapshots and per-task errors. A missing or conflicting claimed
+thread ID is not an observable chat. Root verifies identities and uses the selected
+client's supported observation APIs when available. In a Codex client that exposes
+`wait_threads` and `read_thread`, Root waits on verified chats in bounded intervals,
+then reads each changed or timed-out chat and reconciles it with `observe`. On startup
+or recovery, read all available pages up to a stated finite budget using returned
+continuation cursors; report history incomplete if exhausted before the last page.
+Deduplicate by thread and message/turn ID, but reconsider unresolved decisions even
+if previously seen. Do not assume undocumented cursor persistence; after lost or
+stale cursors start a new bounded scan. Use bounded backoff and a finite session;
+state how observation will continue and explicitly report when it stops.
+
+Keep distinct: active or inactive Root observation, client unavailable, incomplete
+history, active chat, idle unfinished chat needing inspection, and terminal durable
+state. An unchanged snapshot or elapsed time does not prove a hang. Client status and
+memory are separate evidence; unsupported or unavailable client observation is unknown.
+The CLI is a snapshot, not a background watcher and cannot wake or message a chat.
+Root's decision, permitted transport, and Socrates acknowledgement are separate facts.
+If there is no permitted way to wake an idle chat, Root reports the unresolved delivery
+and next action; never claim receipt or success. Respect each client tool's own
+permission rules, including requirements for direct user permission. No guarantee of
+delivery exists while no supported observer is active.
 
 ## Triage and planning
 

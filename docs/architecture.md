@@ -79,8 +79,8 @@ user task
   -> gate validates the next state transition
 ```
 
-Root is only the entry and recovery boundary. It may create or reopen the separate
-Socrates chat and pass its task id, but it cannot claim the task, advance a lifecycle
+Root handles entry, recovery and observation. It may create or reopen the separate
+Socrates chat, observe its state and communicate with the owner, but cannot claim the task, advance a lifecycle
 step, delegate, or implement task work. Only a claimed Socrates chat persists task
 results to the episodic store. Specialists return structured data into a durable
 project-local outbox. Socrates acknowledges an outbox result in the same database
@@ -179,8 +179,8 @@ binding and task database.
 
 Adapter file installation, Desktop discovery, and real-chat claim/restore are distinct
 states. Only the first is filesystem-testable here; both Desktop states remain
-`unverified`. The project entry requires explicit/manual transfer to a real separate
-chat, its actual thread identity and the existing claim guard. Native subagents—even a
+`unverified`. Project entry requires an explicit transfer to a real separate chat using
+supported client capabilities, its actual thread identity and the existing claim guard. Native subagents—even a
 persona named Socrates—are not task chats and cannot substitute for that transfer.
 Unavailable identity or exact reopening is a stop, not an invitation to invent an API.
 

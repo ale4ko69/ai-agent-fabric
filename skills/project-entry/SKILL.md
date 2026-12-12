@@ -1,6 +1,6 @@
 ---
 name: agent-fabric-project
-description: Enter or restore this project's pinned Fabric workflow, with explicit manual transfer to a separate real Socrates chat. Never substitutes native subagents or invents chat identity.
+description: Enter or restore this project's pinned Fabric workflow, with explicit transfer to a separate real Socrates chat. Never substitutes native subagents or invents chat identity.
 ---
 
 # Project-local Fabric entry
@@ -22,19 +22,23 @@ launcher `project agent-context <project-root> --role orchestrator --json` and
 applies its common instructions at entry under higher-priority contracts. Root
 does not apply the orchestrator-only section: it is for the claimed Socrates chat.
 On lookup failure or ambiguous overlay, stop and report the error before task work.
-Root is entry and recovery
-only: it cannot claim, plan, implement, delegate to specialists, or write durable
+Root handles entry, recovery and observation: it cannot claim, plan, implement, delegate to specialists, or write durable
 task memory. Use the existing read-only task picker/restore command to select an
 existing task, or preview a new task with `start` and apply only after explicit
 owner authorization.
 
 `start --apply` creates a pending claim, not a running Socrates. `restore` returns
 the durable task id, state and existing chat binding; it does not reopen a chat.
+Root remains the owner's contact and monitors all delegated tasks through supported
+client observation and read-only `observe` snapshots. Follow the bounded protocol in
+`docs/workflow.md#root-observation-and-communication` from the pinned release;
+report missing client capabilities and do not promise delivery without an observer.
 
-## Explicit/manual transfer
+## Explicit transfer
 
-1. Ask the owner to create a separate **real Desktop project chat**, or manually
-   reopen the exact chat already bound to this task. Do not silently use the current
+1. Use a supported client tool to create a separate **real Desktop project chat**
+   when the owner has authorized it, or reopen the exact bound chat. If unavailable,
+   report the actual required owner action. Do not silently use the current
    Root chat, another task's chat, or a native role/subagent named `socrates`.
 2. Transfer the exact task id, pinned project context, applicable
    `docs/agents/socrates.md`, task package and returned activation packet to that

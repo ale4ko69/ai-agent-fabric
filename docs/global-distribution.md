@@ -311,9 +311,10 @@ and `git status` under the project's own Git rules.
 
 Successful file installation means the expected agent files and native skill links
 can be observed by the runtime. It does not attest app discovery or a separate Socrates
-chat. Both Desktop discovery and claim/restore remain `unverified`. Root can only
-transfer manually to a real separate chat using its actual Desktop thread ID; if
-identity or exact reopening is unavailable, stop. No fictitious Desktop API or
+chat. Both Desktop discovery and claim/restore remain `unverified`. Root uses only
+supported client capabilities to transfer to a real separate chat with its actual
+Desktop thread ID and remains responsible for observing it. If identity or exact
+reopening is unavailable, stop that handoff and report the limitation. No fictitious Desktop API or
 native-subagent substitution is provided.
 
 The local Python launcher verifies its embedded release-manifest digest and every

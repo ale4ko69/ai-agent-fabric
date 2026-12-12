@@ -44,13 +44,13 @@ Both use a separate real Socrates chat. Stop if that handoff is unavailable.
    preview, repeat with `--apply`. Declining either preview leaves that operation
    unapplied; initialization approval never implies task creation approval.
 5. Forward the complete `socrates_chat_request` to a separate real Socrates chat.
-   With the local adapter, follow the explicit manual transfer in the pinned
+   With the local adapter, follow the explicit transfer in the pinned
    project-entry skill and include this New Product skill from the pinned release.
    With the plugin, follow the ordinary start skill's separate-chat handoff.
    Only the separate chat may claim the task using its real thread identity.
    Stop if that identity or handoff is unavailable.
 
-Root stops at entry/recovery. Root must not brainstorm, plan, delegate, implement,
+Root handles entry, recovery and observation as the owner's point of contact. Root must not brainstorm, plan, delegate, implement,
 or write discovery decisions. If binding, task creation, chat creation/reopening, or
 activation delivery fails, report it and use the explicit recovery path only.
 Do not continue task work in Root.

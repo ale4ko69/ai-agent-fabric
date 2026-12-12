@@ -399,7 +399,7 @@ class DistributionLifecycleTest(unittest.TestCase):
             self.assertIn("SessionStart", hooks["hooks"])
             self.assertTrue((plugin / "hooks" / "codex_session_start.py").is_file())
 
-    def test_generated_codex_bootstrap_requires_a_separate_socrates_chat_and_recovery_only_root(self) -> None:
+    def test_generated_codex_bootstrap_keeps_root_observation_and_socrates_boundaries(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory) / "fabric-home"
 
@@ -407,9 +407,13 @@ class DistributionLifecycleTest(unittest.TestCase):
             bootstrap = (release / "adapters" / "codex" / "bootstrap.md").read_text(encoding="utf-8")
 
             self.assertIn("socrates_chat_request", bootstrap)
-            self.assertIn("create or reopen the named separate Socrates chat", bootstrap)
-            self.assertIn("Root must not present itself as Socrates", bootstrap)
-            self.assertIn("chat creation, or activation-packet delivery fails", bootstrap)
+            self.assertIn("separate Socrates chat using supported capabilities", bootstrap)
+            self.assertIn("Only that chat may claim, plan, delegate to specialists, implement, and write task memory", bootstrap)
+            self.assertIn("Root remains the owner's contact and monitors delegated chats", bootstrap)
+            self.assertIn("read-only `observe` snapshots", bootstrap)
+            self.assertIn("Root does not impersonate Socrates", bootstrap)
+            self.assertIn("uses explicit recovery when activation fails", bootstrap)
+            self.assertIn("Respect client permissions and distinguish a decision from its acknowledged delivery", bootstrap)
             self.assertIn("autonomous delivery", bootstrap)
             self.assertIn("durable `rollout` step", bootstrap)
             stable_bootstrap = (home / "adapters" / "codex" / "bootstrap.md").read_text(encoding="utf-8")
