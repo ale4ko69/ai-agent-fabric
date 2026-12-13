@@ -11,7 +11,7 @@ from typing import Any
 from .distribution import project_context
 
 
-_ROLES = frozenset({"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance"})
+_ROLES = frozenset({"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance", "design"})
 _BLOCK_BEGIN = "<!-- fabric:agent-instructions begin -->"
 _BLOCK_END = "<!-- fabric:agent-instructions end -->"
 _ROLE = re.compile(r"<!-- fabric:agent ([a-z-]+) (begin|end) -->")

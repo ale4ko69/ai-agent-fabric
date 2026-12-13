@@ -18,7 +18,7 @@ Project-specific guidance for Athena.
 <!-- fabric:agent-instructions end -->
 ```
 
-The other canonical IDs are `explore`, `plan`, `opponent`, `dev`, `validation`
+The other canonical IDs are `explore`, `plan`, `opponent`, `dev`, `design`, `validation`
 and `maintenance`. Only whitespace and non-nested role sections belong inside the
 block; duplicates, unknown roles, malformed or unbalanced delimiters are errors.
 The pinned launcher's `project agent-context <project-root> --role <role> --json`

@@ -62,7 +62,7 @@ class CodexProjectTest(unittest.TestCase):
             first = codex_project.codex_project_preview(self.project)
             second = codex_project.codex_project_preview(self.project)
         self.assertEqual(first, second)
-        self.assertEqual(len(first["files"]), 8)
+        self.assertEqual(len(first["files"]), 9)
         self.assertTrue(all(item["before"] is None for item in first["files"]))
         self.assertEqual(len(first["links"]), 2)
         self.assertEqual(first["desktop_discovery"], "unverified")
@@ -89,6 +89,40 @@ class CodexProjectTest(unittest.TestCase):
         skill = (self.release / codex_project.SKILL_DIRECTORY / "SKILL.md").read_text(encoding="utf-8")
         for text in ("real Desktop thread ID", "stop", "Root does not execute this claim", "unverified"):
             self.assertIn(text, skill)
+
+    def test_design_overlay_and_rendered_contract(self) -> None:
+        overlay = self.project / ".agent-fabric/project-overlay.md"
+        overlay.write_text("Common\n<!-- fabric:agent-instructions begin -->\n<!-- fabric:agent design begin -->\nDesign only\n<!-- fabric:agent design end -->\n<!-- fabric:agent dev begin -->\nDev only\n<!-- fabric:agent dev end -->\n<!-- fabric:agent-instructions end -->\n", encoding="utf-8")
+        result = self.launcher("project", "agent-context", str(self.project), "--role", "design", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        context = json.loads(result.stdout)
+        self.assertEqual(context["agent_instructions"].splitlines(), ["Design only"])
+        rendered = (self.release / codex_project.AGENT_DIRECTORY / "daedalus.toml").read_text(encoding="utf-8")
+        for phrase in ("mockups", "reusable components", "verify", "--role design"):
+            self.assertIn(phrase, rendered)
+        self.assertNotIn("Dev only", context["agent_instructions"])
+
+    def test_legacy_receipt_validation(self) -> None:
+        preview = codex_project.codex_project_preview(self.project)
+        record = {key: preview[key] for key in ("schema_version", "mode", "client", "project_root", "fabric_release", "release_manifest_sha256", "format_revision", "preview_sha256", "directories", "links", "desktop_discovery", "claim_restore")}
+        record["files"] = [{"path": item["path"], "sha256": item["sha256"]} for item in preview["files"] if not item["path"].endswith("daedalus.toml")]
+        codex_project.validate_codex_project_installation(record)
+        record["files"].pop()
+        with self.assertRaises(ValueError):
+            codex_project.validate_codex_project_installation(record)
+
+    def test_design_delegation_contract(self) -> None:
+        from ai_agent_fabric.memory import _valid_request
+        request = {"idempotency_key": "design-request", "session_id": "ui-task", "agent": "design", "task_id": "ui-task", "scope_artifact": "spec.md", "input_artifacts": ["spec.md"], "required_outputs": ["mockup.md"]}
+        self.assertTrue(_valid_request(request))
+        if jsonschema:
+            schema = json.loads((SOURCE / "schemas/delegation-request.schema.json").read_text(encoding="utf-8"))
+            jsonschema.validate(request, schema)
+        request["agent"] = "invented"
+        self.assertFalse(_valid_request(request))
+        if jsonschema:
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(request, schema)
 
     @unittest.skipIf(tomllib is None, "TOML parsing requires Python 3.11+ or the optional tomli test dependency")
     def test_all_generated_personas_parse_as_standalone_agent_toml(self) -> None:

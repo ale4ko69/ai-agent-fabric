@@ -11,7 +11,7 @@ from .project_state import state_path
 TIERS = {"economy", "standard", "deep"}
 PRICE_POLICIES = {"minimize", "balanced", "quality-first"}
 CANONICAL_ROLES = {"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation"}
-OPTIONAL_ROLES = {"maintenance"}
+OPTIONAL_ROLES = {"maintenance", "design"}
 
 
 def default_routing() -> dict[str, Any]:
@@ -24,6 +24,7 @@ def default_routing() -> dict[str, Any]:
             "opponent": {"capability_floor": "standard", "cost_policy": "minimize", "allowed": ["standard", "deep"]},
             "dev": {"capability_floor": "standard", "cost_policy": "balanced", "allowed": ["standard", "deep"]},
             "review": {"capability_floor": "standard", "cost_policy": "minimize", "allowed": ["standard", "deep"]},
+            "design": {"capability_floor": "standard", "cost_policy": "balanced", "allowed": ["standard", "deep"]},
             "validation": {"capability_floor": "standard", "cost_policy": "minimize", "allowed": ["standard", "deep"]},
             "maintenance": {"capability_floor": "standard", "cost_policy": "balanced", "allowed": ["standard", "deep"]}
         }

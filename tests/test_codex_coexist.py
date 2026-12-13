@@ -59,6 +59,32 @@ class CoexistTest(unittest.TestCase):
         self.assertEqual((codex / "config.toml").read_bytes(), b"configuration")
         self.assertEqual((codex / "AGENTS.md").read_bytes(), b"instructions")
 
+    def test_legacy_v2_uninstall_recovery_preserves_user_files(self):
+        plan = codex_project.codex_project_preview(self.project)
+        codex_project.install_codex_project(self.project, expected_preview_sha256=plan["preview_sha256"])
+        receipt = self.project / codex_project.RECEIPT
+        record = json.loads(receipt.read_bytes())
+        record["files"] = [item for item in record["files"] if not item["path"].endswith("daedalus.toml")]
+        receipt.write_bytes(project_install._json_bytes(record))
+        agents = self.project / ".codex/agents"
+        (agents / "daedalus.toml").write_bytes(b"unmanaged owner agent")
+        (agents / "socrates.toml").write_bytes(b"modified owner agent")
+        preview = uninstall_preview(self.project)
+        self.assertEqual(len(preview["files"]), 8)
+        from ai_agent_fabric.codex_journal import Journal
+        original = Journal.perform
+        def interrupt(journal, action, target, operation):
+            if action == "remove-link":
+                raise OSError("interrupted removal")
+            return original(journal, action, target, operation)
+        with mock.patch.object(Journal, "perform", interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted removal"):
+                uninstall(self.project, expected_preview_sha256=preview["preview_sha256"])
+        pending = recovery_preview(self.project)
+        recover(self.project, expected_preview_sha256=pending["preview_sha256"])
+        self.assertEqual((agents / "daedalus.toml").read_bytes(), b"unmanaged owner agent")
+        self.assertEqual((agents / "socrates.toml.user-backup.1").read_bytes(), b"modified owner agent")
+        self.assertFalse((agents / "socrates.toml").exists())
     def test_preview_rejects_stale_user_file(self):
         path = self.project / ".codex/agents/socrates.toml"
         path.parent.mkdir(parents=True)

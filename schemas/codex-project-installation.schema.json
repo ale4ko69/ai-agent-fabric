@@ -52,9 +52,9 @@
       }
     },
     "files": {
-      "type": "array", "minItems": 8, "maxItems": 8, "uniqueItems": true,
+      "type": "array", "minItems": 8, "maxItems": 9, "uniqueItems": true,
       "items": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"],
-        "properties": {"path": {"enum": [".codex/agents/socrates.toml", ".codex/agents/aristotle.toml", ".codex/agents/plato.toml", ".codex/agents/kepler.toml", ".codex/agents/heracles.toml", ".codex/agents/athena.toml", ".codex/agents/euclid.toml", ".codex/agents/metis.toml"]},
+        "properties": {"path": {"enum": [".codex/agents/socrates.toml", ".codex/agents/aristotle.toml", ".codex/agents/plato.toml", ".codex/agents/kepler.toml", ".codex/agents/heracles.toml", ".codex/agents/athena.toml", ".codex/agents/euclid.toml", ".codex/agents/metis.toml", ".codex/agents/daedalus.toml"]},
           "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}}
     }
   },

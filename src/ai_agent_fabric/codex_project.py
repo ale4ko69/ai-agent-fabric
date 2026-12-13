@@ -26,7 +26,7 @@ PENDING = ".agent-fabric/codex-project-pending.json"
 PERSONAS = {
     "orchestrator": "socrates", "explore": "aristotle", "plan": "plato",
     "opponent": "kepler", "dev": "heracles", "review": "athena",
-    "validation": "euclid", "maintenance": "metis",
+    "validation": "euclid", "maintenance": "metis", "design": "daedalus",
 }
 COMMON_BOUNDARY = (
     "For Fabric tasks, use only the project's pinned local launcher: "
@@ -265,7 +265,9 @@ def validate_codex_project_installation(record: dict[str, Any]) -> None:
         expected_paths = {f".codex/agents/{name}.toml" for name in PERSONAS.values()}
         if not isinstance(files, list) or any(not isinstance(item, dict) or set(item) != {"path", "sha256"} for item in files):
             raise ValueError("Invalid Codex agent file inventory")
-        if len(files) != len(expected_paths) or {item["path"] for item in files} != expected_paths:
+        actual_paths = {item["path"] for item in files}
+        legacy_paths = expected_paths - {".codex/agents/daedalus.toml"}
+        if len(files) != len(actual_paths) or actual_paths not in (expected_paths, legacy_paths):
             raise ValueError("Codex agent inventory must match the canonical personas")
         if any(not isinstance(item["sha256"], str) or not DIGEST_PATTERN.fullmatch(item["sha256"]) for item in files):
             raise ValueError("Invalid Codex agent baseline digest")
@@ -373,10 +375,9 @@ def codex_project_status(target: str | Path) -> dict[str, Any]:
             report.update({"file_installation": "installed", "ownership": RECEIPT,
                            "links_observed": len(record["links"]), "modified_files": modified})
             return report
-        if (
-            {path.name for path in (project / ".codex/agents").iterdir()}
-            != {f"{persona}.toml" for persona in PERSONAS.values()}
-        ):
+        names = {path.name for path in (project / ".codex/agents").iterdir()}
+        expected_names = {f"{persona}.toml" for persona in PERSONAS.values()}
+        if names not in (expected_names, expected_names - {"daedalus.toml"}):
             raise ValueError("Unmanaged agents appeared in the linked release")
         report.update({"file_installation": "installed", "ownership": RECEIPT, "links_observed": len(record["links"])})
     except (OSError, ValueError) as error:

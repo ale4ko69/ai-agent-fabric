@@ -163,6 +163,25 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(status["file_installation"], "installed")
         self.assertEqual(status["desktop_discovery"], "unverified")
 
+    def test_update_legacy_receipt_preserves_new_persona_collision(self) -> None:
+        adapter = codex_project.codex_project_preview(self.project)
+        try:
+            codex_project.install_codex_project(self.project, expected_preview_sha256=adapter["preview_sha256"])
+        except OSError as error:
+            self.skipTest(f"Native directory symlinks are unavailable: {error}")
+        receipt = self.project / codex_project.RECEIPT
+        record = json.loads(receipt.read_bytes())
+        record["files"] = [entry for entry in record["files"] if not entry["path"].endswith("daedalus.toml")]
+        receipt.write_bytes(project_install._json_bytes(record))
+        persona = self.project / ".codex/agents/daedalus.toml"
+        persona.write_bytes(b"owner agent")
+        preview = self._preview()
+        entry = next(item for item in preview["adapter"]["agent_files"] if item["path"].endswith("daedalus.toml"))
+        self.assertIsNotNone(entry["backup"])
+        self._apply(preview)
+        self.assertEqual((self.project / entry["backup"]).read_bytes(), b"owner agent")
+        self.assertEqual(codex_project.codex_project_status(self.project)["file_installation"], "installed")
+
     def test_equal_memory_cleanup_crash_cannot_roll_back_removed_release(self) -> None:
         project = Path(self.temp.name).resolve() / "same-schema-project"
         project.mkdir()
