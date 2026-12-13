@@ -356,11 +356,12 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
         adapter_record = json.loads(adapter_bytes.decode("utf-8"))
         if adapter_record["schema_version"] == 2:
             from .codex_files import observe_file, backup_name
-            for entry in adapter_record["files"]:
-                path = project / entry["path"]
+            old_baselines = {entry["path"]: entry["sha256"] for entry in adapter_record["files"]}
+            for name in sorted(f".codex/agents/{persona}.toml" for persona in PERSONAS.values()):
+                path = project / name
                 observed = observe_file(path)
-                backup = backup_name(path).relative_to(project).as_posix() if observed is not None and observed["sha256"] != entry["sha256"] else None
-                agent_files.append({"path": entry["path"], "old": observed, "backup": backup})
+                backup = backup_name(path).relative_to(project).as_posix() if observed is not None and observed["sha256"] != old_baselines.get(name) else None
+                agent_files.append({"path": name, "old": observed, "backup": backup})
             _assert_agent_git_visibility(project, [item["backup"] for item in agent_files if item["backup"]])
     version = distribution._source_version(source)
     distribution._validate_version(version)
@@ -482,7 +483,7 @@ def _target_records(project: Path, plan: dict[str, Any], release_files: dict[str
         if adapter["schema_version"] == 2:
             prefix = f"{RUNTIME_DIRECTORY}/releases/{plan['to_release']}/{AGENT_DIRECTORY}"
             updated = []
-            for entry in adapter["files"]:
+            for entry in plan["adapter"]["agent_files"]:
                 name = entry["path"]
                 data = release_files[f"{prefix}/{PurePosixPath(name).name}"]
                 updated.append({"path": name, "sha256": _sha(data)})
@@ -704,10 +705,10 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
             raise ValueError("Old adapter does not match its release manifest")
         if v2:
             baselines = {entry["path"]: entry["sha256"] for entry in old_adapter["files"]}
-            if set(baselines) != {entry["path"] for entry in agents}:
+            if not set(baselines).issubset({entry["path"] for entry in agents}):
                 raise ValueError("Agent inventory does not match the ownership receipt")
             for entry in agents:
-                if (entry["backup"] is not None) != (entry["old"] is not None and entry["old"]["sha256"] != baselines[entry["path"]]):
+                if (entry["backup"] is not None) != (entry["old"] is not None and entry["old"]["sha256"] != baselines.get(entry["path"])):
                     raise ValueError("Agent backup requirement does not match baseline")
     temporary = [name + ".fabric-update.tmp" for name in [PROJECT_RECEIPT,
         ".agent-fabric/fabric-binding.json", f"{RUNTIME_DIRECTORY}/installation.json", LAUNCHER,
@@ -1899,6 +1900,18 @@ def _legacy_nested_git_ignores(project: Path, environment: Any, release: Path) -
     return False
 
 
+def _release_persona_names(release: Path) -> set[str]:
+    """Accept only the known current or pre-Daedalus release inventory."""
+    names = {path.name for path in release.iterdir()}
+    current = {f"{name}.toml" for name in PERSONAS.values()}
+    if names not in (current, current - {"daedalus.toml"}):
+        raise ValueError("Pinned release has an unexpected agent inventory")
+    for name in names:
+        if not stat.S_ISREG(_check_path(release / name, owned=True).st_mode):
+            raise ValueError("Pinned persona must be an ordinary file")
+    return names
+
+
 def project_codex_migration_preview(target: str | Path) -> dict[str, Any]:
     """Preview a verified legacy adapter conversion; do not follow foreign links."""
     from .codex_project import _runtime, _observe_link, validate_codex_project_installation
@@ -1921,7 +1934,9 @@ def project_codex_migration_preview(target: str | Path) -> dict[str, Any]:
     for link in record["links"]:
         _observe_link(project, link)
     agents = project / ".codex/agents"
-    if {p.name for p in agents.iterdir()} != {f"{name}.toml" for name in PERSONAS.values()}:
+    release = project / RUNTIME_DIRECTORY / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY
+    persona_names = _release_persona_names(release)
+    if {p.name for p in agents.iterdir()} != persona_names:
         raise ValueError("Legacy agent directory has unexpected content")
     # Only the old adapter's identifiable Fabric block may be rewritten.
     environment = detect_environment()
@@ -1950,10 +1965,10 @@ def project_codex_migration_preview(target: str | Path) -> dict[str, Any]:
                           "new": base64.b64encode(replacement_git).decode("ascii")}
     files = []
     release = project / RUNTIME_DIRECTORY / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY
-    for persona in sorted(PERSONAS.values()):
-        path = release / f"{persona}.toml"
+    for name in sorted(persona_names):
+        path = release / name
         _check_path(path, owned=True)
-        files.append({"path": f".codex/agents/{persona}.toml", "sha256": _sha(path.read_bytes())})
+        files.append({"path": f".codex/agents/{name}", "sha256": _sha(path.read_bytes())})
     directories = sorted(set(record["directories"]) | {".codex/agents"})
     replacement = dict(record, schema_version=2, directories=directories, links=record["links"][1:], files=files)
     validate_codex_project_installation(replacement)
@@ -2004,7 +2019,8 @@ def project_codex_migration_recovery_preview(target: str | Path) -> dict[str, An
     if os.path.lexists(agents) and stat.S_ISDIR(agents.lstat().st_mode) and not getattr(agents, "is_junction", lambda: False)():
         from .codex_files import backup_name
         baseline = {item["path"]: item["sha256"] for item in plan.get("new_receipt", {}).get("files", [])}
-        if set(baseline) != {f".codex/agents/{name}.toml" for name in PERSONAS.values()}:
+        allowed = {f".codex/agents/{name}.toml" for name in PERSONAS.values()}
+        if set(baseline) not in (allowed, allowed - {".codex/agents/daedalus.toml"}):
             raise ValueError("Invalid migration agent inventory")
         for name, digest in sorted(baseline.items()):
             state = observed.get(name)
@@ -2067,7 +2083,7 @@ def project_codex_migration_recover(target: str | Path, *, offline_confirmed: bo
     if current not in (old, new):
         raise ValueError("Codex receipt changed during migration")
     release = project / RUNTIME_DIRECTORY / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY
-    expected = {f".codex/agents/{name}.toml": _sha((release / f"{name}.toml").read_bytes()) for name in PERSONAS.values()}
+    expected = {f".codex/agents/{name}": _sha((release / name).read_bytes()) for name in _release_persona_names(release)}
     if {item["path"]: item["sha256"] for item in replacement["files"]} != expected:
         raise ValueError("Codex migration files differ from release")
     expected_record = dict(original, schema_version=2,
@@ -2184,7 +2200,7 @@ def rollback_project_codex_migration(target: str | Path, *, expected_preview_sha
         replacement = plan["new_receipt"]
         validate_codex_project_installation(replacement)
         release = project / RUNTIME_DIRECTORY / "releases" / runtime["fabric_release"] / AGENT_DIRECTORY
-        expected = {f".codex/agents/{name}.toml": _sha((release / f"{name}.toml").read_bytes()) for name in PERSONAS.values()}
+        expected = {f".codex/agents/{name}": _sha((release / name).read_bytes()) for name in _release_persona_names(release)}
         candidate = dict(original, schema_version=2, directories=sorted(set(original["directories"]) | {".codex/agents"}),
                          links=original["links"][1:], files=replacement["files"])
         if (original["schema_version"] != 1 or original["project_root"] != str(project) or

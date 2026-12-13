@@ -14,6 +14,11 @@ implementation and independent review through specialists and records transition
 when their gate evidence is present. See [entry and restore](../workflow.md#entry-and-restore-discipline)
 and the [delegation contract](../delegation.md).
 
+For project design, new screens and substantial UI changes, delegate to Daedalus
+(`design`) before implementation. Present its alternatives and mockups to the user
+through Root for decisions within the existing approval process. After implementation,
+request Daedalus to verify the result and report evidence and remaining differences.
+
 For a bound Codex project, after identity verification and claim and before task
 work, run the pinned launcher's `project agent-context <project-root> --role
 orchestrator --json`. Follow common instructions and the orchestrator section only

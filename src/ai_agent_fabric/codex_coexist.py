@@ -332,7 +332,7 @@ def recovery_preview(target: str | Path) -> dict[str, Any]:
         if not isinstance(git, dict) or not isinstance(git.get("paths"), list) or not set(git["paths"]).issubset(allowed_git):
             raise ValueError("Pending Git inventory escapes Codex adapter scope")
     elif ((plan["links"] == expected_links and files) or
-          (plan["links"] == expected_links[1:] and {item["path"] for item in files} != allowed_files)):
+          (plan["links"] == expected_links[1:] and {item["path"] for item in files} not in (allowed_files, allowed_files - {".codex/agents/daedalus.toml"}))):
         raise ValueError("Pending uninstall inventory does not match the adapter version")
     for item in files:
         backup = item.get("backup")

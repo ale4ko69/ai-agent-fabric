@@ -12,6 +12,7 @@ adapters must render from it and may not define a competing role contract.
 | Opponent | Kepler | [kepler.md](kepler.md) |
 | Dev | Heracles | [heracles.md](heracles.md) |
 | Review | Athena | [athena.md](athena.md) |
+| Design | Daedalus | [daedalus.md](daedalus.md) |
 | Validation | Euclid | [euclid.md](euclid.md) |
 | Maintenance (optional) | Metis | [metis.md](metis.md) |
 
