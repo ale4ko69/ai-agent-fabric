@@ -1,4 +1,5 @@
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -242,6 +243,46 @@ class CodexProjectTest(unittest.TestCase):
                 result = self.launcher(*command, "--thread-id", "current-chat", "--json")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(output.read_bytes().splitlines()), len(before.splitlines()) + 1)
+
+    def test_two_bound_clients_progress_independent_tasks_concurrently(self) -> None:
+        owners = (("codex", "codex-task", "codex-test-chat"), ("copilot", "copilot-task", "copilot-test-chat"))
+        for _, task, _ in owners:
+            start_task(self.project, task, "small-bug", task)
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+
+        def claim(owner: tuple[str, str, str]) -> subprocess.CompletedProcess:
+            _, task, chat = owner
+            return self.launcher("socrates", "claim", str(self.project), "--session", task, "--thread-id", chat, "--json")
+
+        def close_intake(task: str, chat: str) -> subprocess.CompletedProcess:
+            return self.launcher(
+                "socrates", "step", str(self.project), "--session", task, "--thread-id", chat,
+                "--step", "intake", "--status", "done", "--closure-artifact",
+                f"docs/specs/active/{task}/tasks.md", "--closure-reason", "Checked intake", "--json",
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for result in pool.map(claim, owners):
+                self.assertEqual(result.returncode, 0, result.stderr)
+            rejected = [pool.submit(close_intake, owners[index][1], owners[1 - index][2]) for index in range(2)]
+            for future in rejected:
+                result = future.result()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("current Socrates chat", result.stderr)
+            accepted = [pool.submit(close_intake, task, chat) for _, task, chat in owners]
+            for future in accepted:
+                result = future.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        for client, task, chat in owners:
+            result = self.launcher("restore", str(self.project), task, "--client", client, "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            memory = json.loads(result.stdout)["memory"]
+            self.assertEqual(memory["socrates_chat"]["thread_id"], chat)
+            self.assertEqual(memory["lifecycle"]["next_action"], "evidence")
 
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)
