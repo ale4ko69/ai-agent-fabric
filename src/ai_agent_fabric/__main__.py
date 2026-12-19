@@ -194,6 +194,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_archive = socrates_sub.add_parser("archive", help="Move one completed task package to the recoverable archive")
     socrates_archive.add_argument("target", type=Path)
     socrates_archive.add_argument("--session", required=True)
+    socrates_archive.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     socrates_archive.add_argument("--reason", required=True)
     socrates_archive.add_argument("--home", type=Path, default=default_fabric_home())
     socrates_archive.add_argument("--json", action="store_true")
@@ -664,8 +665,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = guard_retry_abandon(args.target.resolve(), args.action, json.loads(args.request))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "archive":
-        require_bound_project(args.target, args.home)
-        result = archive_completed_task(args.target.resolve(), args.session, args.reason)
+        result = archive_completed_task(args.target.resolve(), args.session, args.reason, thread_id=task_writer_thread())
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "signal":
         require_bound_project(args.target, args.home)
@@ -718,7 +718,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             result = {"approval_path": str(attest_root_approval(args.target, args.task_id, args.reviewed_kepler_sha256, args.grant_id, args.grant_sha256, args.root_chat_reference)), "agent_attested": True}
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "spec" and args.spec_command == "archive":
-        require_bound_project(args.target, args.home)
+        binding = require_bound_project(args.target, args.home)
+        if len(binding["clients"]) > 1:
+            parser.error("Use socrates archive with the current --thread-id in a multi-client project")
         print(archive_task(args.target, args.task_id, args.reason))
     elif args.command == "bootstrap" and args.bootstrap_target == "bash":
         if args.install:

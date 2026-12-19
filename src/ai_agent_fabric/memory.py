@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import hashlib
 import re
@@ -1534,16 +1535,23 @@ def resolve_guard_failure(
         connection.close()
 
 
-def archive_completed_lifecycle(project_root: Path, session_id: str, reason: str) -> dict[str, str]:
+def archive_completed_lifecycle(
+    project_root: Path, session_id: str, reason: str, *,
+    thread_id: str | None = None, move_package: Callable[[], Path] | None = None,
+) -> dict[str, str]:
     """Record that a claimed Socrates task has moved to its recoverable archive."""
     if not _safe_identifier(session_id) or not isinstance(reason, str) or not reason.strip():
         raise ValueError("Task archive requires a session and reason")
     _reject_secret_fields({"reason": reason})
     connection = connect(project_root, create=False)
+    result = {"session_id": session_id, "status": "archived"}
     try:
         _require_current_schema_connection(connection)
         with connection:
-            _assert_archiveable_lifecycle(connection, session_id)
+            connection.execute("BEGIN IMMEDIATE")
+            _assert_archiveable_lifecycle(connection, session_id, thread_id)
+            if move_package is not None:
+                result["package"] = str(move_package())
             existing = connection.execute(
                 "SELECT 1 FROM records WHERE session_id=? AND kind='task-archived' LIMIT 1", (session_id,)
             ).fetchone()
@@ -1554,28 +1562,16 @@ def archive_completed_lifecycle(project_root: Path, session_id: str, reason: str
                 )
             connection.execute("UPDATE sessions SET status='archived', updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
             connection.execute("UPDATE task_lifecycles SET next_action='archived' WHERE session_id=?", (session_id,))
-        return {"session_id": session_id, "status": "archived"}
+        return result
     finally:
         connection.close()
 
 
-def archive_preflight(project_root: Path, session_id: str) -> None:
-    """Verify archive authority before the recoverable package move begins."""
-    if not _safe_identifier(session_id):
-        raise ValueError("Task archive requires a safe session")
-    connection = connect(project_root, create=False)
-    try:
-        _require_current_schema_connection(connection)
-        _assert_archiveable_lifecycle(connection, session_id)
-    finally:
-        connection.close()
-
-
-def _assert_archiveable_lifecycle(connection: sqlite3.Connection, session_id: str) -> None:
-    chat = connection.execute("SELECT status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+def _assert_archiveable_lifecycle(
+    connection: sqlite3.Connection, session_id: str, thread_id: str | None,
+) -> None:
+    _require_socrates_owner(connection, session_id, thread_id)
     lifecycle = connection.execute("SELECT status FROM task_lifecycles WHERE session_id=?", (session_id,)).fetchone()
-    if chat is None or chat["status"] != "claimed":
-        raise PermissionError("Task archive requires a claimed separate Socrates chat")
     if lifecycle is None or lifecycle["status"] != "completed":
         raise ValueError("Only a completed task lifecycle may be archived")
 

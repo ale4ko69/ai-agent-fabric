@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .harness import flush_guard_traces, resume_snapshot
-from .memory import activate_task_lifecycle, archive_completed_lifecycle, archive_preflight, database_path, initialize, prepare_socrates_chat, record, require_current_schema, restore as restore_memory
+from .memory import activate_task_lifecycle, archive_completed_lifecycle, database_path, initialize, prepare_socrates_chat, record, require_current_schema, restore as restore_memory
 from .identifiers import require_task_id, slugify
 from .task_specs import archive_task as archive_task_package, archived_package_path, create_task, new_product_context, package_path, task_root, workflow_steps
 
@@ -184,20 +184,22 @@ def observe_tasks(project_root: Path, task_ids: list[str]) -> dict[str, Any]:
     return {"observer": "inactive", "client_status": "unknown", "tasks": results}
 
 
-def archive_completed_task(project_root: Path, task_id: str, reason: str) -> dict[str, str]:
+def archive_completed_task(
+    project_root: Path, task_id: str, reason: str, *, thread_id: str | None = None,
+) -> dict[str, str]:
     """Move a completed package to the recoverable archive and record that transition."""
     root = project_root.resolve()
-    archive_preflight(root, task_id)
-    active_package = package_path(root, task_id)
-    archived_package = archived_package_path(root, task_id)
-    if active_package.is_dir():
-        destination = archive_task_package(root, task_id, reason)
-    elif archived_package.is_dir():
-        destination = archived_package
-    else:
+
+    def move_package() -> Path:
+        active_package = package_path(root, task_id)
+        archived_package = archived_package_path(root, task_id)
+        if active_package.is_dir():
+            return archive_task_package(root, task_id, reason)
+        if archived_package.is_dir():
+            return archived_package
         raise FileNotFoundError(f"Task package does not exist: {active_package}")
-    recorded = archive_completed_lifecycle(root, task_id, reason)
-    return {"package": str(destination), **recorded}
+
+    return archive_completed_lifecycle(root, task_id, reason, thread_id=thread_id, move_package=move_package)
 
 
 def _socrates_chat_request(task_id: str, title: str) -> dict[str, str]:
