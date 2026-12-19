@@ -18,7 +18,7 @@ from .task_specs import new_product_context, new_product_mvp_preview, package_pa
 
 SECRET_FIELD_MARKERS = {"token", "password", "secret", "apikey", "authorization", "credential", "privatekey"}
 CANONICAL_AGENTS = {"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance", "design"}
-MEMORY_SCHEMA_VERSION = 16
+MEMORY_SCHEMA_VERSION = 17
 SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 SAFE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 SECRET_VALUE_PATTERNS = (
@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS task_lifecycles (
 CREATE TABLE IF NOT EXISTS socrates_chats (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   thread_id TEXT UNIQUE,
+  client TEXT CHECK(client IN ('codex', 'copilot', 'claude')),
   status TEXT NOT NULL CHECK(status IN ('awaiting-claim', 'claimed')),
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   claimed_at TEXT
@@ -193,6 +194,8 @@ def migrate_connection(connection: sqlite3.Connection, *, migration_timestamp: s
         raise ValueError("Legacy memory contains an untrusted reserved Guard success record")
     if prior_version < 16 and connection.execute("SELECT 1 FROM records WHERE kind LIKE 'guard-retry-abandon%' LIMIT 1").fetchone():
         raise ValueError("Legacy memory contains an untrusted reserved Guard abandonment record")
+    if prior_version < 17 and connection.execute("SELECT 1 FROM records WHERE kind='socrates-chat-transferred' LIMIT 1").fetchone():
+        raise ValueError("Legacy memory contains an untrusted reserved Socrates handoff record")
     legacy_incidents = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()
     v15 = connection.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents_v15'").fetchone()
     if v15 is not None and v15["type"] == "table":
@@ -216,6 +219,9 @@ def migrate_connection(connection: sqlite3.Connection, *, migration_timestamp: s
         connection.execute("ALTER TABLE task_steps ADD COLUMN closure_artifact TEXT")
     if "closure_reason" not in step_columns:
         connection.execute("ALTER TABLE task_steps ADD COLUMN closure_reason TEXT")
+    chat_columns = {row["name"] for row in connection.execute("PRAGMA table_info(socrates_chats)")}
+    if "client" not in chat_columns:
+        connection.execute("ALTER TABLE socrates_chats ADD COLUMN client TEXT CHECK(client IN ('codex', 'copilot', 'claude'))")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS legacy_result_outbox ("
         "original_id INTEGER PRIMARY KEY, idempotency_key TEXT NOT NULL, session_id TEXT NOT NULL, "
@@ -359,6 +365,9 @@ def _require_current_schema_connection(connection: sqlite3.Connection) -> None:
     step_columns = {row["name"] for row in connection.execute("PRAGMA table_info(task_steps)")}
     if not {"closure_artifact", "closure_reason"}.issubset(step_columns):
         raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
+    chat_columns = {row["name"] for row in connection.execute("PRAGMA table_info(socrates_chats)")}
+    if "client" not in chat_columns:
+        raise ValueError("Socrates chat ownership schema is missing its client column")
 
 
 def start_session(project_root: Path, session_id: str, title: str, actor: str = "orchestrator") -> None:
@@ -456,35 +465,101 @@ def prepare_socrates_chat(project_root: Path, session_id: str) -> None:
         connection.close()
 
 
-def claim_socrates_chat(project_root: Path, session_id: str, thread_id: str) -> dict[str, Any]:
+def claim_socrates_chat(
+    project_root: Path, session_id: str, thread_id: str, *, client: str | None = None,
+) -> dict[str, Any]:
     """Bind one visible Socrates chat before it may run the task lifecycle."""
     if not _safe_identifier(session_id) or not _safe_identifier(thread_id):
         raise ValueError("Socrates chat identifiers must be safe")
+    if client is not None and client not in {"codex", "copilot", "claude"}:
+        raise ValueError("Invalid Socrates claim client")
     connection = connect(project_root, create=False)
     try:
         _require_current_schema_connection(connection)
         with connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT thread_id, status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+            row = connection.execute("SELECT thread_id, client, status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
             if row is None:
                 raise KeyError("Task has no pending Socrates chat")
             if row["status"] == "claimed":
-                if row["thread_id"] != thread_id:
+                if row["thread_id"] != thread_id or (client and row["client"] and row["client"] != client):
                     raise ValueError("Task is already claimed by a different Socrates chat")
+                if client and row["client"] is None:
+                    raise ValueError("Legacy claim has no verified client; use an explicit transfer to a new chat")
                 action = _derive_task_action(connection, session_id, project_root=project_root)
                 return {"thread_id": thread_id, **action}
             connection.execute(
-                "UPDATE socrates_chats SET thread_id=?, status='claimed', claimed_at=COALESCE(claimed_at, CURRENT_TIMESTAMP) WHERE session_id=?",
-                (thread_id, session_id),
+                "UPDATE socrates_chats SET thread_id=?, client=?, status='claimed', claimed_at=COALESCE(claimed_at, CURRENT_TIMESTAMP) WHERE session_id=?",
+                (thread_id, client, session_id),
             )
             connection.execute("UPDATE sessions SET status='active', updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
             action = _derive_task_action(connection, session_id, project_root=project_root)
             connection.execute("UPDATE task_lifecycles SET next_action=?, status=? WHERE session_id=?", (action["next_action"], action["status"], session_id))
             connection.execute(
                 "INSERT INTO records(session_id, kind, actor, summary, evidence_json) VALUES (?, 'socrates-chat-claimed', 'orchestrator', 'socrates-chat-claimed', ?)",
-                (session_id, json.dumps({"thread_id": thread_id}, ensure_ascii=False, sort_keys=True)),
+                (session_id, json.dumps({"thread_id": thread_id, "client": client}, ensure_ascii=False, sort_keys=True)),
             )
         return {"thread_id": thread_id, **action}
+    finally:
+        connection.close()
+
+
+def transfer_socrates_chat(
+    project_root: Path, session_id: str, old_thread_id: str, new_thread_id: str, new_client: str,
+    *, expected: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Preview or record an operator-confirmed handoff without advancing the workflow."""
+    if not all(_safe_identifier(value) for value in (session_id, old_thread_id, new_thread_id)):
+        raise ValueError("Socrates handoff identifiers must be safe")
+    if old_thread_id == new_thread_id or new_client not in {"codex", "copilot"}:
+        raise ValueError("Socrates handoff requires a different chat and a supported client")
+    _reject_secret_fields({"old_thread_id": old_thread_id, "new_thread_id": new_thread_id})
+    confirmed = expected is not None
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE" if confirmed else "BEGIN")
+            _require_socrates_owner(connection, session_id, old_thread_id)
+            if _new_product_mvp_scope(connection, project_root, session_id) is not None:
+                raise ValueError("New Product task handoff is not supported")
+            owner = connection.execute(
+                "SELECT client FROM socrates_chats WHERE session_id=?", (session_id,),
+            ).fetchone()
+            lifecycle = connection.execute(
+                "SELECT status, next_action FROM task_lifecycles WHERE session_id=?", (session_id,),
+            ).fetchone()
+            if lifecycle is None or lifecycle["status"] == "completed":
+                raise ValueError("Only unfinished Socrates tasks may be transferred")
+            if connection.execute("SELECT 1 FROM socrates_chats WHERE thread_id=?", (new_thread_id,)).fetchone():
+                raise ValueError("Destination chat already owns a task")
+            history = connection.execute(
+                "SELECT evidence_json FROM records WHERE session_id=? AND "
+                "kind IN ('socrates-chat-claimed', 'socrates-chat-transferred')", (session_id,),
+            ).fetchall()
+            for row in history:
+                evidence = json.loads(row["evidence_json"])
+                if new_thread_id in (evidence.get("thread_id"), evidence.get("old_thread_id")):
+                    raise ValueError("Destination chat previously owned this task; open a fresh session")
+            handoff = {
+                "session_id": session_id, "old_thread_id": old_thread_id, "old_client": owner["client"],
+                "thread_id": new_thread_id, "client": new_client, "next_action": lifecycle["next_action"],
+                "status": lifecycle["status"],
+            }
+            if confirmed:
+                if expected != {**handoff, "transferred": False}:
+                    raise ValueError("Task changed after the handoff preview; inspect a fresh preview")
+                connection.execute(
+                    "UPDATE socrates_chats SET thread_id=?, client=?, claimed_at=CURRENT_TIMESTAMP WHERE session_id=?",
+                    (new_thread_id, new_client, session_id),
+                )
+                connection.execute(
+                    "INSERT INTO records(session_id, kind, actor, summary, evidence_json) "
+                    "VALUES (?, 'socrates-chat-transferred', 'orchestrator', 'socrates-chat-transferred', ?)",
+                    (session_id, json.dumps(handoff, sort_keys=True)),
+                )
+                connection.execute("UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (session_id,))
+        return {**handoff, "transferred": confirmed}
     finally:
         connection.close()
 
@@ -799,6 +874,8 @@ def record(project_root: Path, session_id: str, kind: str, actor: str, summary: 
         raise ValueError("MVP owner approval must use the claimed Socrates attestation operation")
     if kind == "guard-retry-succeeded" or kind.startswith("guard-retry-abandon"):
         raise ValueError("Guard retry transitions must use the claimed Socrates operation")
+    if kind in {"socrates-chat-claimed", "socrates-chat-transferred"}:
+        raise ValueError("Socrates ownership records require the dedicated claim or transfer operation")
     _reject_secret_fields({"summary": summary, "evidence": evidence})
     connection = connect(project_root, create=False)
     try:
@@ -1049,6 +1126,7 @@ def restore(project_root: Path, session_id: str) -> dict[str, Any]:
     connection = connect(project_root, create=False)
     try:
         _require_current_schema_connection(connection)
+        connection.execute("BEGIN")
         session = connection.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
         if session is None:
             raise KeyError(session_id)
@@ -1071,7 +1149,7 @@ def restore(project_root: Path, session_id: str) -> dict[str, Any]:
             "SELECT task_package, next_action, status, started_at, resumed_at FROM task_lifecycles WHERE session_id=?", (session_id,)
         ).fetchone()
         socrates_chat = connection.execute(
-            "SELECT thread_id, status, created_at, claimed_at FROM socrates_chats WHERE session_id=?", (session_id,)
+            "SELECT thread_id, client, status, created_at, claimed_at FROM socrates_chats WHERE session_id=?", (session_id,)
         ).fetchone()
         steps = connection.execute(
             "SELECT step_id, status, closure_artifact, closure_reason FROM task_steps WHERE session_id=? ORDER BY rowid", (session_id,)

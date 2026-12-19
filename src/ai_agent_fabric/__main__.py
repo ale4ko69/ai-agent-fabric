@@ -19,7 +19,7 @@ from .maintenance import apply_candidate, candidate_digest, inspect_operation, p
 from .socrates import diagnose
 from .entrypoints import archive_completed_task, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
-from .memory import guard_retry_abandon, socrates_write_scope
+from .memory import guard_retry_abandon, socrates_write_scope, transfer_socrates_chat
 from .socrates import record_guard_failure, record_guard_retry_success, record_harness_signal, resolve_guard, transition_step
 from .project_install import install_project, project_install_preview, restrict_runtime_command
 from .project_update import project_update_preview as project_only_update_preview, project_recovery_preview, update_project_only, repair_project_only, rollback_project_only
@@ -141,8 +141,18 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_claim.add_argument("target", type=Path)
     socrates_claim.add_argument("--session", required=True)
     socrates_claim.add_argument("--thread-id", required=True)
+    socrates_claim.add_argument("--client", choices=("codex", "copilot", "claude"))
     socrates_claim.add_argument("--home", type=Path, default=default_fabric_home())
     socrates_claim.add_argument("--json", action="store_true")
+    handoff = socrates_sub.add_parser("transfer", help="Preview or confirm transfer to a fresh Socrates chat")
+    handoff.add_argument("target", type=Path)
+    handoff.add_argument("--session", required=True)
+    handoff.add_argument("--from-thread-id", required=True)
+    handoff.add_argument("--to-thread-id", required=True)
+    handoff.add_argument("--to-client", required=True, choices=("codex", "copilot"))
+    handoff.add_argument("--apply", action="store_true", help="Require owner confirmation in an interactive terminal")
+    handoff.add_argument("--home", type=Path, default=default_fabric_home())
+    handoff.add_argument("--json", action="store_true")
     for command, help_text, argument in (
         ("submit-request", "Queue a typed delegation request", "--request"),
         ("dispatch-request", "Mark a queued delegation as dispatched", "--key"),
@@ -615,9 +625,36 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "claim":
-        require_bound_project(args.target, args.home)
-        result = claim_socrates_chat(args.target.resolve(), args.session, args.thread_id)
+        binding = require_bound_project(args.target, args.home)
+        if len(binding["clients"]) > 1 and args.client is None:
+            parser.error("--client is required for a claim in a multi-client project")
+        if args.client is not None and args.client not in binding["clients"]:
+            parser.error(f"Client is not bound to this project: {args.client}")
+        client = args.client if args.client is not None else ("copilot" if binding["client"] == "copilot" else None)
+        result = claim_socrates_chat(args.target.resolve(), args.session, args.thread_id, client=client)
         flush_guard_traces(args.target)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "socrates" and args.socrates_command == "transfer":
+        binding = require_bound_project(args.target, args.home)
+        if len(binding["clients"]) != 2 or args.to_client not in binding["clients"]:
+            parser.error("Socrates transfer requires a project bound to both Codex and Copilot")
+        transfer_args = (args.target.resolve(), args.session, args.from_thread_id, args.to_thread_id, args.to_client)
+        try:
+            result = transfer_socrates_chat(*transfer_args)
+            if args.apply:
+                if not sys.stdin.isatty() or not sys.stdout.isatty():
+                    parser.error("Socrates transfer --apply requires an interactive owner confirmation")
+                expected = f"transfer {args.session} {args.from_thread_id} {args.to_client} {args.to_thread_id}"
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                prompt = (
+                    "Only proceed after stopping the old chat's work and verifying the real destination session ID. "
+                    f"Type exactly `{expected}`: "
+                )
+                if input(prompt) != expected:
+                    parser.error("Socrates transfer was not confirmed")
+                result = transfer_socrates_chat(*transfer_args, expected=result)
+        except (OSError, ValueError, sqlite3.Error, EOFError) as error:
+            parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command in {"submit-request", "dispatch-request", "acknowledge-result"}:
         require_bound_project(args.target, args.home)

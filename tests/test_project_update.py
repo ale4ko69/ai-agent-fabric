@@ -84,8 +84,9 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
         self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.37")
         with closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 17)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
+            self.assertIsNone(connection.execute("SELECT client FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0])
         self.assertFalse((self.project / project_update.UPDATE_JOURNAL).exists())
 
     def test_interruption_before_switch_can_repair_or_roll_back(self) -> None:
@@ -275,7 +276,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
         self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.37")
         with closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 17)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
 
 

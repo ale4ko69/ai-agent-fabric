@@ -395,6 +395,6 @@ class GuardRetryAbandonTest(GuardRetrySuccessTest):
             self.assertTrue(writer.result(timeout=10)["created"])
             migration.result(timeout=10)
         with closing(sqlite3.connect(database)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 16)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 17)
             self.assertEqual(db.execute("SELECT count(*) FROM guard_failures").fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT incident_id FROM guard_incidents_v16").fetchone()[0], "incident-1")

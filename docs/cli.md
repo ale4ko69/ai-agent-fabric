@@ -126,6 +126,22 @@ it does not claim or transfer the task. Adding a second adapter to an existing
 installation and transferring task ownership are separate operations, not
 effects of `restore` or editing the example binding.
 
+On a dual binding, initial `socrates claim` requires `--client codex` or
+`--client copilot` and the real ID of that client's visible Socrates session.
+To move an unfinished task, stop the old session's work, reconcile in-flight
+actions, and open a fresh destination session. Preview the exact handoff:
+
+```bash
+ai-agent-fabric socrates transfer <target> --session <task-id> --from-thread-id <old-id> --to-client copilot --to-thread-id <new-id> --json
+```
+
+Repeat with `--apply` in an interactive terminal and type the shown confirmation.
+Fabric records the previous and new sessions without changing the current step or
+its approvals. It rejects a stale preview and does not reuse a former owner's
+chat ID for that task. This is operator-attested: Fabric does not stop a running
+client, authenticate chat IDs against either vendor, or revoke OS-level file access.
+New Product transfer is not supported.
+
 ### Project-only update and recovery
 
 From the trusted target-release checkout, preview and apply use a source runner;

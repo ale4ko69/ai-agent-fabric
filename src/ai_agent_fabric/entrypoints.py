@@ -170,6 +170,7 @@ def observe_tasks(project_root: Path, task_ids: list[str]) -> dict[str, Any]:
             if not isinstance(thread_id, str) or not thread_id.strip():
                 thread_id = None
             results.append({"task_id": task_id, "status": "ok", "thread_id": thread_id,
+                            "client": chat.get("client") if thread_id else None,
                             "binding_status": "claimed" if thread_id else "unavailable",
                             "lifecycle": memory["lifecycle"]})
         except (OSError, ValueError, KeyError, sqlite3.Error) as error:

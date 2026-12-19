@@ -23,8 +23,8 @@ except ImportError:
     jsonschema = None
 
 from ai_agent_fabric import codex_project, distribution, project_install
-from ai_agent_fabric.entrypoints import restore_task, start_task
-from ai_agent_fabric.memory import claim_socrates_chat
+from ai_agent_fabric.entrypoints import observe_tasks, restore_task, start_task
+from ai_agent_fabric.memory import claim_socrates_chat, record, transfer_socrates_chat
 from ai_agent_fabric.socrates import transition_step
 
 
@@ -254,8 +254,10 @@ class CodexProjectTest(unittest.TestCase):
         binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
 
         def claim(owner: tuple[str, str, str]) -> subprocess.CompletedProcess:
-            _, task, chat = owner
-            return self.launcher("socrates", "claim", str(self.project), "--session", task, "--thread-id", chat, "--json")
+            client, task, chat = owner
+            return self.launcher(
+                "socrates", "claim", str(self.project), "--session", task, "--thread-id", chat, "--client", client, "--json",
+            )
 
         def close_intake(task: str, chat: str) -> subprocess.CompletedProcess:
             return self.launcher(
@@ -282,7 +284,59 @@ class CodexProjectTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             memory = json.loads(result.stdout)["memory"]
             self.assertEqual(memory["socrates_chat"]["thread_id"], chat)
+            self.assertEqual(memory["socrates_chat"]["client"], client)
             self.assertEqual(memory["lifecycle"]["next_action"], "evidence")
+
+    def test_task_handoff_preserves_progress_and_fences_the_previous_chat(self) -> None:
+        task = "shared-handoff"
+        start_task(self.project, "Shared handoff", "small-bug", task)
+        claim_socrates_chat(self.project, task, "codex-test-chat", client="codex")
+        artifact = f"docs/specs/active/{task}/tasks.md"
+        transition_step(self.project, task, "intake", "done", artifact, "Checked intake", thread_id="codex-test-chat")
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+        before = restore_task(self.project, task)["memory"]
+        command = ("socrates", "transfer", str(self.project), "--session", task,
+                   "--from-thread-id", "codex-test-chat", "--to-thread-id", "copilot-test-chat",
+                   "--to-client", "copilot", "--json")
+        probe = self.launcher(*command)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        preview = json.loads(probe.stdout)
+        denied = self.launcher(*command, "--apply")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("interactive owner confirmation", denied.stderr)
+        self.assertEqual(restore_task(self.project, task)["memory"], before)
+
+        changed_action = {**preview, "next_action": "intake"}
+        args = (self.project, task, "codex-test-chat", "copilot-test-chat", "copilot")
+        with self.assertRaisesRegex(ValueError, "fresh preview"):
+            transfer_socrates_chat(*args, expected=changed_action)
+        transfer_socrates_chat(*args, expected=preview)
+        after = restore_task(self.project, task)["memory"]
+        self.assertEqual(after["lifecycle"], before["lifecycle"])
+        self.assertEqual(after["steps"], before["steps"])
+        self.assertEqual(after["socrates_chat"]["client"], "copilot")
+        self.assertEqual(after["records"][-1]["evidence"]["old_thread_id"], "codex-test-chat")
+        self.assertEqual(after["records"][-1]["kind"], "socrates-chat-transferred")
+        self.assertEqual(observe_tasks(self.project, [task])["tasks"][0]["client"], "copilot")
+        with self.assertRaisesRegex(ValueError, "dedicated claim or transfer"):
+            record(self.project, task, "socrates-chat-transferred", "orchestrator", "Forged handoff", {})
+        with self.assertRaisesRegex(PermissionError, "current Socrates chat"):
+            transition_step(self.project, task, "evidence", "done", artifact, "Old write", thread_id="codex-test-chat")
+        with self.assertRaisesRegex(ValueError, "fresh session"):
+            transfer_socrates_chat(self.project, task, "copilot-test-chat", "codex-test-chat", "codex")
+        transition_step(self.project, task, "evidence", "done", artifact, "New write", thread_id="copilot-test-chat")
+        self.assertEqual(restore_task(self.project, task)["memory"]["lifecycle"]["next_action"], "implementation")
+
+        reverse_args = (self.project, task, "copilot-test-chat", "fresh-codex-test-chat", "codex")
+        reverse_preview = transfer_socrates_chat(*reverse_args)
+        transfer_socrates_chat(*reverse_args, expected=reverse_preview)
+        reverse_state = restore_task(self.project, task)["memory"]
+        self.assertEqual(reverse_state["socrates_chat"]["client"], "codex")
+        self.assertEqual(reverse_state["lifecycle"]["next_action"], "implementation")
+        self.assertEqual(reverse_state["records"][-1]["evidence"]["old_client"], "copilot")
 
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)
