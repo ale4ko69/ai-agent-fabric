@@ -102,6 +102,53 @@ class CodexProjectTest(unittest.TestCase):
             self.assertIn(phrase, rendered)
         self.assertNotIn("Dev only", context["agent_instructions"])
 
+    def test_add_second_client_to_existing_project_binding(self) -> None:
+        def launch(command: str, client: str, *args: str) -> subprocess.CompletedProcess:
+            return self.launcher("project", command, str(self.project), "--client", client, *args, "--json")
+
+        before = launch("context", "codex")
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertNotEqual(launch("context", "copilot").returncode, 0)
+
+        state = self.project / ".agent-fabric"
+        binding_file = state / "fabric-binding.json"
+        memory = state / "memory.db"
+        receipt = state / "project-installation.json"
+        overlay = state / "project-overlay.md"
+        overlay.write_bytes(
+            b"Shared\n<!-- fabric:agent-instructions begin -->\n"
+            b"<!-- fabric:agent orchestrator begin -->\nSocrates only\n"
+            b"<!-- fabric:agent orchestrator end -->\n<!-- fabric:agent-instructions end -->\n",
+        )
+        original = {path: path.read_bytes() for path in (memory, receipt, overlay)}
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_text(json.dumps(binding), encoding="utf-8")
+
+        contexts = {}
+        roles = {}
+        for client in ("codex", "copilot"):
+            result = launch("context", client)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            contexts[client] = json.loads(result.stdout)
+            result = launch("agent-context", client, "--role", "orchestrator")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            roles[client] = json.loads(result.stdout)
+        self.assertEqual(contexts["copilot"]["client"], "copilot")
+        self.assertEqual(contexts["copilot"]["clients"], ["codex", "copilot"])
+        self.assertEqual(contexts["copilot"]["release_root"], json.loads(before.stdout)["release_root"])
+        self.assertEqual(contexts["copilot"]["project_contracts"], contexts["codex"]["project_contracts"])
+        self.assertEqual(roles["copilot"], roles["codex"])
+        self.assertEqual(roles["copilot"]["agent_instructions"], "Socrates only\n")
+        self.assertNotEqual(launch("context", "claude").returncode, 0)
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+
+        binding["clients"].reverse()
+        binding_file.write_text(json.dumps(binding), encoding="utf-8")
+        invalid = launch("context", "copilot")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("primary client first", invalid.stderr)
+
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)
         record = {key: preview[key] for key in ("schema_version", "mode", "client", "project_root", "fabric_release", "release_manifest_sha256", "format_revision", "preview_sha256", "directories", "links", "desktop_discovery", "claim_restore")}

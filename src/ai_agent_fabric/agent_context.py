@@ -1,4 +1,4 @@
-"""Read a bound Codex project's common and role-specific overlay instructions."""
+"""Read a bound project's common and role-specific overlay instructions."""
 
 from __future__ import annotations
 
@@ -17,13 +17,15 @@ _BLOCK_END = "<!-- fabric:agent-instructions end -->"
 _ROLE = re.compile(r"<!-- fabric:agent ([a-z-]+) (begin|end) -->")
 
 
-def agent_context(target: Path, role: str, home: Path | None = None) -> dict[str, Any]:
+def agent_context(
+    target: Path, role: str, home: Path | None = None, *, client: str | None = None,
+) -> dict[str, Any]:
     """Return common text and exactly one role section, without modifying the overlay."""
     if role not in _ROLES:
         raise ValueError("Requested role is not a canonical Fabric technical role")
-    context = project_context(target, home)
-    if context["client"] != "codex":
-        raise ValueError("Agent overlay context requires a Codex project binding")
+    context = project_context(target, home, client=client)
+    if context["client"] not in {"codex", "copilot"}:
+        raise ValueError("Agent overlay context requires a Codex or Copilot project binding")
     registry = json.loads(Path(context["shared_contracts"]["agent_profiles"]).read_text(encoding="utf-8"))
     entries = registry.get("profiles") if isinstance(registry, dict) else None
     if not isinstance(entries, list) or len(entries) != len(_ROLES) or {

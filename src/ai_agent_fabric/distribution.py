@@ -519,6 +519,9 @@ def project_status(project_root: Path, fabric_home: Path | None = None) -> dict[
         # Project-only ownership имеет приоритет; повреждённый local runtime не ищет global.
         from .project_install import local_fabric_home
         local_home = local_fabric_home(project)
+        clients = binding_clients(binding)
+        if len(clients) > 1 and local_home is None:
+            raise ValueError("Multiple bound clients require a project-local runtime")
         home = local_home or (fabric_home or default_fabric_home()).expanduser().resolve()
         if local_home is not None:
             report.update({"installation_mode": "project-runtime", "client_activation": "none"})
@@ -543,6 +546,7 @@ def project_status(project_root: Path, fabric_home: Path | None = None) -> dict[
     except (ValueError, OSError) as error:
         report.update({"status": "invalid", "error": str(error)})
         return report
+    report["clients"] = list(clients)
     if report["pending_update"]:
         report.update({"status": "update-pending", "client": binding["client"], "release": binding["fabric_release"]})
         return report
@@ -569,7 +573,9 @@ def require_bound_project(
     return report
 
 
-def project_context(project_root: Path, fabric_home: Path | None = None) -> dict[str, Any]:
+def project_context(
+    project_root: Path, fabric_home: Path | None = None, *, client: str | None = None,
+) -> dict[str, Any]:
     """Return only the read-only contracts a selected client needs for a bound project."""
     project = project_root.resolve()
     from .project_install import local_fabric_home
@@ -577,6 +583,10 @@ def project_context(project_root: Path, fabric_home: Path | None = None) -> dict
     home = local_home or (fabric_home or default_fabric_home()).expanduser().resolve()
     report = require_bound_project(project, home)
     binding = _load_project_binding(state_path(project, PROJECT_BINDING_FILE))
+    clients = binding_clients(binding)
+    selected = binding["client"] if client is None else client
+    if selected not in clients:
+        raise ValueError(f"Client is not bound to this project: {selected}")
     release = release_path(home, binding["fabric_release"])
     # A context is consumed by an external client.  Resolve every local contract
     # now, so a binding or config symlink cannot make that client read outside
@@ -588,7 +598,8 @@ def project_context(project_root: Path, fabric_home: Path | None = None) -> dict
     work_tracking = _project_contract_file(project, ".agent-fabric/config/work-tracking.json", "work tracking config")
     return {
         "project_root": str(project),
-        "client": binding["client"],
+        "client": selected,
+        "clients": list(clients),
         "release": binding["fabric_release"],
         "current_release": report["current_release"],
         "update_available": report["update_available"],
@@ -596,7 +607,7 @@ def project_context(project_root: Path, fabric_home: Path | None = None) -> dict
         "shared_contracts": {
             "agent_profiles": str(release / "core" / "agent-profiles.json"),
             "gates": str(release / "core" / "gates.json"),
-            "adapter_manifest": None if local_home else str(release / "adapters" / binding["client"] / "adapter-manifest.json"),
+            "adapter_manifest": None if local_home else str(release / "adapters" / selected / "adapter-manifest.json"),
         },
         "project_contracts": {
             "profile": str(profile),
@@ -1485,10 +1496,23 @@ def _resolved_symlink_target(path: Path) -> Path:
 
 def validate_project_binding(binding: dict[str, Any]) -> None:
     required = {"schema_version", "fabric_release", "client", "profile", "project_overlay", "enabled_packs"}
-    if not isinstance(binding, dict) or set(binding) != required:
+    if not isinstance(binding, dict):
         raise ValueError("project binding must use the declared object shape")
-    if type(binding.get("schema_version")) is not int or binding["schema_version"] != 1 or binding.get("client") not in SUPPORTED_CLIENTS:
+    version = binding.get("schema_version")
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("invalid project binding schema version")
+    if set(binding) != (required | {"clients"} if version == 2 else required):
+        raise ValueError("project binding must use the declared object shape")
+    if not isinstance(binding["client"], str) or binding["client"] not in SUPPORTED_CLIENTS:
         raise ValueError("invalid project binding identity")
+    if version == 2:
+        clients = binding["clients"]
+        if (
+            not isinstance(clients, list) or len(clients) != 2
+            or any(not isinstance(client, str) for client in clients)
+            or set(clients) != {"codex", "copilot"} or clients[0] != binding["client"]
+        ):
+            raise ValueError("multi-client binding must list Codex and Copilot, primary client first")
     _validate_version(str(binding.get("fabric_release", "")))
     for field in ("profile", "project_overlay"):
         value = binding.get(field)
@@ -1499,6 +1523,10 @@ def validate_project_binding(binding: dict[str, Any]) -> None:
     packs = binding.get("enabled_packs")
     if not isinstance(packs, list) or len(set(packs)) != len(packs) or any(not isinstance(pack, str) or not pack for pack in packs):
         raise ValueError("project binding enabled_packs must be a unique string list")
+
+
+def binding_clients(binding: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(binding["clients"]) if binding["schema_version"] == 2 else (binding["client"],)
 
 
 def _safe_project_relative_path(value: str) -> bool:

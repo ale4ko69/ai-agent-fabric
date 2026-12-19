@@ -468,11 +468,13 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_status_command.add_argument("--json", action="store_true")
     project_context_command = project_sub.add_parser("context", help="Show read-only pinned release and project-contract paths for a bound project")
     project_context_command.add_argument("target", type=Path)
+    project_context_command.add_argument("--client", help="Select a client already bound to the project")
     project_context_command.add_argument("--home", type=Path, default=default_fabric_home())
     project_context_command.add_argument("--json", action="store_true")
     agent_context_command = project_sub.add_parser("agent-context", help="Read common and one role's project overlay instructions")
     agent_context_command.add_argument("target", type=Path)
     agent_context_command.add_argument("--role", required=True)
+    agent_context_command.add_argument("--client", help="Select a client already bound to the project")
     agent_context_command.add_argument("--home", type=Path, default=default_fabric_home())
     agent_context_command.add_argument("--json", action="store_true")
     project_data_command = project_sub.add_parser("data", help="Read the versioned project data snapshot")
@@ -985,12 +987,15 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         for path in paths:
             print(path)
     elif args.command == "project" and args.project_command == "context":
-        context = project_context(args.target, args.home)
+        try:
+            context = project_context(args.target, args.home, client=args.client)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         print(json.dumps(context, ensure_ascii=False, indent=2) if args.json else context)
     elif args.command == "project" and args.project_command == "agent-context":
         from .agent_context import agent_context
         try:
-            context = agent_context(args.target, args.role, args.home)
+            context = agent_context(args.target, args.role, args.home, client=args.client)
         except (OSError, UnicodeError, ValueError) as error:
             parser.error(str(error))
         print(json.dumps(context, ensure_ascii=False, indent=2) if args.json else context)
