@@ -514,6 +514,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_center = project_sub.add_parser("command-center", help="Open the local read-only Command Center")
     project_center.add_argument("target", type=Path)
     project_center.add_argument("--home", type=Path, default=default_fabric_home())
+    project_tools_command = project_sub.add_parser("tools", help="List shared Fabric tools and declared project commands")
+    project_tools_command.add_argument("target", type=Path)
+    project_tools_command.add_argument("--home", type=Path, default=default_fabric_home())
+    project_tools_command.add_argument("--json", action="store_true")
     project_command_preview = project_sub.add_parser("command-preview", help="Resolve one declared project command after host capability checks")
     project_command_preview.add_argument("target", type=Path)
     project_command_preview.add_argument("name")
@@ -1110,9 +1114,33 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             serve(args.target, args.home)
         except (OSError, ValueError) as error:
             parser.exit(1, f"{error}\n")
+    elif args.command == "project" and args.project_command == "tools":
+        from .project_tools import project_tool_catalog
+
+        try:
+            catalog = project_tool_catalog(args.target, args.home)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Tool catalog unavailable: {error}\n")
+        print(json.dumps(catalog, ensure_ascii=False, indent=2) if args.json else catalog)
     elif args.command == "project" and args.project_command == "command-preview":
-        require_bound_project(args.target, args.home)
-        command = resolve_project_command(load_project_profile(args.target), args.name)
+        failures = {}
+        try:
+            require_bound_project(args.target, args.home)
+            profile = load_project_profile(args.target)
+        except (OSError, ValueError) as error:
+            failures = {"code": "invalid_project", "message": str(error)}
+        else:
+            try:
+                command = resolve_project_command(profile, args.name)
+            except KeyError as error:
+                failures = {"code": "undeclared_command", "message": error.args[0]}
+            except ValueError as error:
+                failures = {"code": "unavailable_command", "message": str(error)}
+        if failures:
+            if args.json:
+                print(json.dumps({"error": failures}, ensure_ascii=False))
+                parser.exit(1)
+            parser.exit(1, f"{failures['message']}\n")
         print(json.dumps(command, ensure_ascii=False, indent=2) if args.json else command)
     elif args.command == "project" and args.project_command in {"journal", "release-notes"}:
         try:

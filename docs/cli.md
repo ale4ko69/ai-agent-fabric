@@ -157,6 +157,21 @@ chat ID for that task. This is operator-attested: Fabric does not stop a running
 client, authenticate chat IDs against either vendor, or revoke OS-level file access.
 New Product transfer is not supported.
 
+### Discovering tools from either client
+
+Use the same pinned launcher from Codex or Copilot:
+
+```bash
+ai-agent-fabric project tools <target> --json
+ai-agent-fabric project command-preview <target> <name> --json
+```
+
+The versioned catalog separates Fabric tool contracts from project commands
+declared in the existing project profile. The catalog lists names and command
+families; use `command-preview` to resolve one declaration on the current host.
+Neither command executes project code, grants permissions, or changes task state.
+In JSON mode a resolution failure returns exit code `1` and `error.code`.
+
 ### Project-only update and recovery
 
 From the trusted target-release checkout, preview and apply use a source runner;

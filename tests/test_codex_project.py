@@ -57,6 +57,39 @@ class CodexProjectTest(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
 
+    def test_pinned_tool_catalog_resolves_named_project_commands_without_executing(self) -> None:
+        profile_path = self.project / ".agent-fabric/profile.json"
+        profile = json.loads(profile_path.read_bytes())
+        profile["commands"] = {
+            "lint": {"family": "python", "command": "python lint_project.py"},
+            "test": {"family": "python", "command": "python -m unittest"},
+        }
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+        memory = self.project / ".agent-fabric/memory.db"
+        before = memory.read_bytes()
+
+        def action(command: str, *args: str) -> subprocess.CompletedProcess:
+            return self.launcher("project", command, str(self.project), *args, "--json")
+
+        result = action("tools")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        catalog = json.loads(result.stdout)
+        self.assertEqual(catalog["release"], self.release.name)
+        self.assertEqual([entry["name"] for entry in catalog["project_commands"]], ["lint", "test"])
+        self.assertTrue(all("command" not in entry for entry in catalog["project_commands"]))
+
+        for name in ("lint", "test"):
+            with self.subTest(name=name):
+                result = action("command-preview", name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                resolved = json.loads(result.stdout)
+                self.assertEqual(resolved["name"], name)
+                self.assertEqual(resolved["command"], profile["commands"][name]["command"])
+        denied = action("command-preview", "not-declared")
+        self.assertEqual(denied.returncode, 1, denied.stderr)
+        self.assertEqual(json.loads(denied.stdout)["error"]["code"], "undeclared_command")
+        self.assertEqual(memory.read_bytes(), before)
+
     def test_preview_is_separate_stable_and_writes_nothing(self) -> None:
         before = {path.relative_to(self.project).as_posix(): path.read_bytes() for path in self.project.rglob("*") if path.is_file()}
         with (
