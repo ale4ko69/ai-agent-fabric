@@ -41,9 +41,8 @@ class AgentRecordTransitions(unittest.TestCase):
 
 
 class AdapterUpdateIntegration(unittest.TestCase):
-    def test_update_preserves_modified_and_missing_agents(self):
+    def test_update_refuses_modified_agent_then_restores_missing_agent(self):
         from unittest import mock
-        import shutil
         from ai_agent_fabric import codex_project, distribution, project_install, project_update
         source = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as root:
@@ -60,18 +59,26 @@ class AdapterUpdateIntegration(unittest.TestCase):
                     self.skipTest("Native symlink privilege unavailable")
                 raise
             target = project / ".codex/agents/socrates.toml"
+            original = target.read_bytes()
             target.write_bytes(b"local change")
             missing = project / ".codex/agents/plato.toml"
             missing.unlink()
+            with self.assertRaisesRegex(ValueError, r"Managed Codex.*socrates\.toml.*back up.*replaces"):
+                project_update.project_update_preview(project, source)
+            self.assertEqual(target.read_bytes(), b"local change")
+            self.assertFalse(missing.exists())
+            backup = project / "socrates-owner-backup.toml"
+            backup.write_bytes(target.read_bytes())
+            target.write_bytes(original)
             with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
                 preview = project_update.project_update_preview(project, source)
                 project_update.update_project_only(project, source, expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
-            self.assertEqual(target.with_name(target.name + ".user-backup.1").read_bytes(), b"local change")
-            self.assertNotEqual(target.read_bytes(), b"local change")
+            self.assertEqual(backup.read_bytes(), b"local change")
+            self.assertEqual(target.read_bytes(), original)
             self.assertTrue(missing.is_file())
             self.assertEqual(codex_project.codex_project_status(project)["file_installation"], "installed")
 
-    def test_rollback_restores_edited_and_missing_agent(self):
+    def test_rollback_removes_agent_created_for_a_missing_file(self):
         from unittest import mock
         from ai_agent_fabric import codex_project, distribution, project_install, project_update
         source = Path(__file__).resolve().parents[1]
@@ -89,7 +96,7 @@ class AdapterUpdateIntegration(unittest.TestCase):
                     self.skipTest("Native symlink privilege unavailable")
                 raise
             target = project / ".codex/agents/socrates.toml"
-            target.write_bytes(b"local change")
+            original = target.read_bytes()
             missing = project / ".codex/agents/plato.toml"
             missing.unlink()
             real_switch = project_update._switch_record
@@ -104,9 +111,8 @@ class AdapterUpdateIntegration(unittest.TestCase):
                         project_update.update_project_only(project, source, expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
                 pending = project_update.project_recovery_preview(project, source)
                 project_update.rollback_project_only(project, source, expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
-            self.assertEqual(target.read_bytes(), b"local change")
+            self.assertEqual(target.read_bytes(), original)
             self.assertFalse(missing.exists())
-            self.assertEqual(target.with_name(target.name + ".user-backup.1").read_bytes(), b"local change")
 
     def test_legacy_link_migration_preserves_neighbor_config(self):
         from unittest import mock
@@ -312,14 +318,16 @@ class AdapterUpdateIntegration(unittest.TestCase):
                     project_install.install_project(project, source, "codex", expected_preview_sha256=preview["preview_sha256"])
                 preview = codex_project.codex_project_preview(project)
                 codex_project.install_codex_project(project, expected_preview_sha256=preview["preview_sha256"])
-                for agent in (project / ".codex/agents").glob("*.toml"):
-                    agent.write_bytes(b"modified before update")
+                render = codex_project.render_project_agents
+                def new_agents(*args):
+                    return {name: content + b"\n# New release\n" for name, content in render(*args).items()}
                 real_replace = os.replace
                 def fail_agent(src, dst):
                     if str(dst).endswith(".toml") and ".codex" in str(dst):
                         raise OSError("agent replace fault")
                     return real_replace(src, dst)
-                with mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]):
+                with (mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]),
+                      mock.patch.object(codex_project, "render_project_agents", side_effect=new_agents)):
                     preview = project_update.project_update_preview(project, source)
                     with mock.patch.object(project_update.os, "replace", side_effect=fail_agent):
                         with self.assertRaisesRegex(OSError, "agent replace fault"):
@@ -387,25 +395,24 @@ class AdapterUpdateIntegration(unittest.TestCase):
             self.assertEqual(exclude.read_bytes(), before)
             self.assertTrue((project / ".codex/agents").is_symlink())
 
-    def test_update_rejects_hidden_actual_backup_before_writing(self):
-        import subprocess
+    def test_apply_stops_if_managed_agent_changes_after_preview(self):
         from unittest import mock
         from ai_agent_fabric import codex_project, distribution, project_install, project_update
         source = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as root:
             project = Path(root).resolve() / "project"
             project.mkdir()
-            subprocess.run(["git", "init", "-q", str(project)], check=True)
             with mock.patch.object(distribution, "_source_version", return_value="0.1.31"):
                 preview = project_install.project_install_preview(project, source, "codex")
                 project_install.install_project(project, source, "codex", expected_preview_sha256=preview["preview_sha256"])
             preview = codex_project.codex_project_preview(project)
             codex_project.install_codex_project(project, expected_preview_sha256=preview["preview_sha256"])
+            preview = project_update.project_update_preview(project, source)
             agent = project / ".codex/agents/socrates.toml"
             agent.write_bytes(b"local user edit")
-            ignore = project / ".gitignore"
-            ignore.write_bytes(b"/.codex/agents/socrates.toml.user-backup.1\n")
-            with self.assertRaisesRegex(ValueError, "required backup"):
-                project_update.project_update_preview(project, source)
+            with (mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]),
+                  self.assertRaisesRegex(ValueError, r"Managed Codex.*socrates\.toml.*back up.*replaces")):
+                project_update.update_project_only(project, source, expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
             self.assertEqual(agent.read_bytes(), b"local user edit")
+            self.assertFalse((project / project_update.UPDATE_JOURNAL).exists())
             self.assertFalse(agent.with_name(agent.name + ".user-backup.1").exists())

@@ -103,7 +103,23 @@ on both preview and apply. The first client remains the installation's primary
 client. A dual binding uses schema version 2 with the primary client first in
 `clients`. Both clients use the same pinned release, task packages, SQLite database,
 and project overlay. Installation prepares TOML and Markdown definitions inside the
-release; it does not make Copilot discover them automatically.
+release. Use the pinned launcher to preview and enable the Copilot adapter on a
+Copilot-only, dual, or previously Codex-only project:
+
+```bash
+ai-agent-fabric project copilot-install <target> --preview --json
+ai-agent-fabric project copilot-install <target> --apply --expected-preview-sha256 <preview_sha256> --json
+```
+
+The adapter copies the pinned Markdown definitions to `.github/agents`, adds
+Copilot to an existing Codex binding without touching SQLite, and refuses to
+overwrite a project-owned agent of the same name. File installation is not
+proof that a running Copilot session discovered the files. A runtime update
+replaces managed Codex and Copilot definitions with the target release versions.
+If a managed definition was edited locally, the update stops and lists the
+affected paths and their pinned originals. Back up any local changes you want to
+keep outside the managed agents directory, restore the pinned originals, then
+review a fresh update preview.
 
 After installation, explicitly use:
 
@@ -122,9 +138,8 @@ is supplied.
 `project context <target> --client <client>` and `project agent-context <target>
 --client <client> --role <role>` select a bound client. `restore <target> <task-id>
 --client <client> --json` reads the same durable task snapshot from either client;
-it does not claim or transfer the task. Adding a second adapter to an existing
-installation and transferring task ownership are separate operations, not
-effects of `restore` or editing the example binding.
+it does not claim or transfer the task. Adapter installation and task transfer
+are separate operations, not effects of `restore`.
 
 On a dual binding, initial `socrates claim` requires `--client codex` or
 `--client copilot` and the real ID of that client's visible Socrates session.

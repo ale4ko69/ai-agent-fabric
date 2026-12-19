@@ -4,6 +4,11 @@ Entries summarize changes in the repository by the version declared in
 `pyproject.toml`. A source entry records code history. Use
 `project context <project> --json` to check the version a particular project runs.
 
+## 0.1.38 source
+
+- Added project-local Codex and Copilot bindings sharing one memory and overlay.
+- Added operator-confirmed task handoffs and per-task adapter visibility in Command Center.
+
 ## 0.1.37 source
 
 - Added explicit task snapshot export and coordinated project update previews,

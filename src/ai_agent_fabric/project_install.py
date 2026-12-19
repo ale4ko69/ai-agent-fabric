@@ -97,6 +97,16 @@ def _check_case_alias(path: Path) -> None:
         raise FileExistsError(f"Case-ambiguous project installation path: {path}")
 
 
+def _managed_agent_conflict(client: str, changes: dict[str, str], release: str) -> ValueError:
+    files = "; ".join(f"{destination} <- {origin}" for destination, origin in changes.items())
+    return ValueError(
+        f"Managed {client} agent files differ from pinned release {release}; operation stopped: {files}. "
+        "If the local changes matter, back up the files outside the managed agents directory. "
+        "Restore the listed files from their pinned paths, then review a fresh preview. "
+        "The update replaces managed files with the target release versions."
+    )
+
+
 def _existing_contracts(project: Path, clients: tuple[str, ...], version: str) -> dict[str, bytes]:
     from .codex_project import PENDING, RECEIPT
 
@@ -526,7 +536,7 @@ def restrict_runtime_command(args: Any, project_root: Path) -> None:
         "recover-unicode-package", "memory", "guards", "socrates", "secret", "spec", "harness", "project",
     }
     if args.command not in allowed or (
-        args.command == "project" and args.project_command not in {"status", "context", "agent-context", "data", "export-tasks", "command-center", "command-preview", "codex-install", "codex-uninstall", "codex-recover", "codex-status", "journal", "release-notes"}
+        args.command == "project" and args.project_command not in {"status", "context", "agent-context", "data", "export-tasks", "command-center", "command-preview", "codex-install", "codex-uninstall", "codex-recover", "codex-status", "copilot-install", "journal", "release-notes"}
     ):
         raise ValueError("Project runtime launcher cannot dispatch installation or distribution commands")
     if hasattr(args, "target"):

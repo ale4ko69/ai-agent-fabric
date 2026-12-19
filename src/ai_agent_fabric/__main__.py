@@ -481,6 +481,13 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_codex_status = project_sub.add_parser("codex-status", help="Observe owned local Codex links without claiming app discovery")
     project_codex_status.add_argument("target")
     project_codex_status.add_argument("--json", action="store_true")
+    project_copilot_install = project_sub.add_parser("copilot-install", help="Preview or install project-local Copilot agents and bind Copilot")
+    project_copilot_install.add_argument("target", type=Path)
+    copilot_install_mode = project_copilot_install.add_mutually_exclusive_group(required=True)
+    copilot_install_mode.add_argument("--preview", action="store_true")
+    copilot_install_mode.add_argument("--apply", action="store_true")
+    project_copilot_install.add_argument("--expected-preview-sha256")
+    project_copilot_install.add_argument("--json", action="store_true")
     project_status_command = project_sub.add_parser("status", help="Inspect Fabric state in a project without writing")
     project_status_command.add_argument("target", type=Path)
     project_status_command.add_argument("--home", type=Path, default=default_fabric_home())
@@ -1063,6 +1070,17 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         except (OSError, ValueError) as error:
             parser.error(str(error))
         print(json.dumps(context, ensure_ascii=False, indent=2) if args.json else context)
+    elif args.command == "project" and args.project_command == "copilot-install":
+        from .copilot_project import copilot_project_preview, install_copilot_project
+
+        if args.apply != bool(args.expected_preview_sha256):
+            parser.error("Copilot adapter --apply requires a reviewed digest; --preview takes no digest")
+        try:
+            result = (install_copilot_project(args.target, expected_preview_sha256=args.expected_preview_sha256)
+                      if args.apply else copilot_project_preview(args.target))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "project" and args.project_command == "agent-context":
         from .agent_context import agent_context
         try:

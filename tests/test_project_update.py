@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import codex_project, distribution, project_install, project_update
+from ai_agent_fabric import codex_project, copilot_project, distribution, project_install, project_update
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -55,7 +55,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(self.database.read_bytes(), before)
         self.assertFalse((self.project / project_update.UPDATE_JOURNAL).exists())
         self.assertEqual(preview["from_release"], "0.1.31")
-        self.assertEqual(preview["to_release"], "0.1.37")
+        self.assertEqual(preview["to_release"], distribution._source_version(SOURCE))
         self.assertEqual(preview["memory"]["schema_version"], 13)
         with self.assertRaisesRegex(ValueError, "preview changed"):
             project_update.update_project_only(self.project, SOURCE, expected_preview_sha256="0" * 64, offline_confirmed=True)
@@ -82,12 +82,35 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         result = self._apply(self._preview())
         self.assertEqual(result["status"], "updated")
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
-        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.37")
+        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], distribution._source_version(SOURCE))
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 17)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
             self.assertIsNone(connection.execute("SELECT client FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0])
         self.assertFalse((self.project / project_update.UPDATE_JOURNAL).exists())
+
+    def test_update_preserves_binding_and_refreshes_managed_copilot_agents(self) -> None:
+        preview = copilot_project.copilot_project_preview(self.project)
+        copilot_project.install_copilot_project(self.project, expected_preview_sha256=preview["preview_sha256"])
+        agent = self.project / ".github/agents/socrates.agent.md"
+        original = agent.read_bytes()
+        agent.write_bytes(original + b"\nUser edit\n")
+        with self.assertRaisesRegex(ValueError, r"Managed Copilot.*socrates\.agent\.md.*back up.*replaces"):
+            self._preview()
+        self.assertTrue(agent.read_bytes().endswith(b"User edit\n"))
+        agent.write_bytes(original)
+        render = copilot_project.render_project_agents
+
+        def new_agents(*args):
+            return {name: content + b"\nNew release.\n" for name, content in render(*args).items()}
+
+        with mock.patch.object(copilot_project, "render_project_agents", side_effect=new_agents):
+            self._apply(self._preview())
+        self.assertEqual(agent.read_bytes(), original + b"\nNew release.\n")
+        active = copilot_project.copilot_project_preview(self.project)
+        self.assertEqual(active["clients"], ["codex", "copilot"])
+        self.assertEqual(active["fabric_release"], distribution._source_version(SOURCE))
+        self.assertEqual(active["status"], "installed")
 
     def test_interruption_before_switch_can_repair_or_roll_back(self) -> None:
         preview = self._preview()
@@ -274,7 +297,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(sum(name.startswith(project_update.UPDATE_DIRECTORY + "/") and not name.endswith("/") for name in removed), len(preview["files"]))
         self.assertTrue({p.relative_to(self.project).as_posix() for p in terminal}.issubset(set(removed)))
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
-        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.37")
+        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], distribution._source_version(SOURCE))
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 17)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
@@ -313,4 +336,4 @@ class HistoricalProjectOnlyUpdateTest(unittest.TestCase):
                 result = project_update.update_project_only(project, SOURCE,
                     expected_preview_sha256=plan["preview_sha256"], offline_confirmed=True)
             self.assertEqual(result["status"], "updated")
-            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.37")
+            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], distribution._source_version(SOURCE))

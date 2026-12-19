@@ -180,6 +180,39 @@ class CodexProjectTest(unittest.TestCase):
         self.assertNotEqual(unknown.returncode, 0)
         self.assertIn("Client is not bound", unknown.stderr)
 
+    def test_copilot_adapter_adds_client_without_replacing_project_files(self) -> None:
+        agents = self.project / ".github/agents"
+        agents.mkdir(parents=True)
+        owner = agents / "watchlist-designer.agent.md"
+        owner.write_bytes(b"Owner configuration")
+        conflict = agents / "socrates.agent.md"
+        conflict.write_bytes(b"Owner's Socrates")
+        state = self.project / ".agent-fabric"
+        preserved = (state / "memory.db", state / "project-overlay.md", state / "project-installation.json", owner)
+        before = {path: path.read_bytes() for path in preserved}
+
+        def action(*args: str) -> subprocess.CompletedProcess:
+            return self.launcher("project", "copilot-install", str(self.project), *args, "--json")
+
+        refusal = action("--preview")
+        self.assertNotEqual(refusal.returncode, 0)
+        self.assertIn("Will not overwrite", refusal.stderr)
+        self.assertEqual(conflict.read_bytes(), b"Owner's Socrates")
+        conflict.unlink()
+        preview = action("--preview")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertFalse(conflict.exists())
+        result = action("--apply", "--expected-preview-sha256", json.loads(preview.stdout)["preview_sha256"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual(record["clients"], ["codex", "copilot"])
+        self.assertEqual(len(record["files"]), 9)
+        self.assertTrue((agents / "daedalus.agent.md").is_file())
+        self.assertEqual({path: path.read_bytes() for path in preserved}, before)
+        again = action("--apply", "--expected-preview-sha256", record["preview_sha256"])
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(json.loads(again.stdout)["status"], "installed")
+
     def test_dual_binding_requires_current_chat_for_step_and_delegation(self) -> None:
         task = "shared-writer"
         start_task(self.project, "Shared writer", "small-bug", task)
