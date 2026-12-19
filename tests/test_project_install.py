@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import distribution, project_install
+from ai_agent_fabric import codex_project, copilot_project, distribution, project_install
 from ai_agent_fabric.memory import MEMORY_SCHEMA_VERSION
 
 
@@ -98,6 +98,37 @@ class ProjectInstallTest(unittest.TestCase):
             for relative in first["files"] + first["directories"] + first["transient_paths"]:
                 self.assertTrue((target / relative).is_relative_to(target / ".agent-fabric"))
             self.assertFalse(any("__pycache__" in item or item.endswith(".pyc") for item in first["files"]))
+
+    def test_copilot_and_dual_project_installations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for clients in (("copilot",), ("codex", "copilot"), ("copilot", "codex")):
+                with self.subTest(clients=clients):
+                    target = root / "-".join(clients)
+                    target.mkdir()
+                    primary, *rest = clients
+                    options = {"also_client": rest[0]} if rest else {}
+                    preview = project_install.project_install_preview(target, SOURCE, primary, **options)
+                    project_install.install_project(
+                        target, SOURCE, primary, expected_preview_sha256=preview["preview_sha256"], **options,
+                    )
+                    status = distribution.project_status(target)
+                    self.assertEqual(status["clients"], list(clients))
+                    context = distribution.project_context(target, client="copilot")
+                    release = Path(context["release_root"])
+                    agents = release / copilot_project.AGENT_DIRECTORY
+                    self.assertEqual(
+                        {file.name for file in agents.iterdir()},
+                        {f"{persona}.agent.md" for persona in codex_project.PERSONAS.values()},
+                    )
+                    self.assertIn(b"disable-model-invocation: true", (agents / "socrates.agent.md").read_bytes())
+                    self.assertIn(b"--client copilot --role design", (agents / "daedalus.agent.md").read_bytes())
+                    self.assertFalse((target / ".github").exists())
+                    self.assertFalse((target / ".codex").exists())
+                    self.assertEqual(list(target.rglob("memory.db")), [target / ".agent-fabric/memory.db"])
+                    if len(clients) == 1:
+                        with self.assertRaisesRegex(ValueError, "Codex is not bound"):
+                            codex_project.codex_project_preview(target)
 
     def test_plan_prepares_stable_manifest_index_and_launcher_without_wall_clock(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

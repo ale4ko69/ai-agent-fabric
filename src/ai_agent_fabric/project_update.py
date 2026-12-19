@@ -16,7 +16,7 @@ from typing import Any
 from . import distribution
 from .agent_profiles import default_profiles
 from .clients import detect_client
-from .codex_project import AGENT_DIRECTORY, PERSONAS, PENDING, RECEIPT, _links, codex_project_status, render_project_agents
+from .codex_project import AGENT_DIRECTORY, PERSONAS, PENDING, RECEIPT, _links, codex_project_status
 from .codex_journal import EVENTS as CODEX_EVENTS
 from .environment import detect_environment
 from .gates import default_gates
@@ -24,7 +24,7 @@ from .memory import MEMORY_SCHEMA_VERSION
 from .project_git import MEMORY_PATH, MEMORY_SIDECARS, project_git_plan
 from .project_install import (LAUNCHER, PROJECT_RECEIPT, PROJECT_RELEASE_EPOCH, RUNTIME_DIRECTORY,
     _check_case_alias, _check_path, _digest, _json_bytes, _launcher, _portable_component, _runtime_exclude_paths,
-    _snapshot, checked_directory, load_project_installation, observe_runtime_git_ownership)
+    _project_agent_assets, _snapshot, checked_directory, load_project_installation, observe_runtime_git_ownership)
 
 
 UPDATE_JOURNAL = ".agent-fabric/project-update.json"
@@ -312,9 +312,7 @@ def _release_snapshot(project: Path, source: Path, version: str) -> tuple[dict[s
     profiles = default_profiles()
     files[f"{prefix}/core/agent-profiles.json"] = _json_bytes(profiles)
     files[f"{prefix}/core/gates.json"] = _json_bytes(default_gates())
-    companions = {persona: files[f"{prefix}/docs/agents/{persona}.md"] for persona in PERSONAS.values()}
-    rendered = render_project_agents(profiles, companions)
-    files.update({f"{prefix}/{AGENT_DIRECTORY}/{persona}.toml": data for persona, data in rendered.items()})
+    files.update(_project_agent_assets(files, prefix, profiles))
     manifest = {
         "schema_version": 2, "version": version, "created_at": PROJECT_RELEASE_EPOCH,
         "memory": {"schema_version": MEMORY_SCHEMA_VERSION, "minimum_compatible": 0},

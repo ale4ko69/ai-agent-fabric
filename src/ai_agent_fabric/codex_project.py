@@ -127,6 +127,9 @@ def _runtime(target: str | Path) -> tuple[Path, dict[str, Any], str]:
     """Только intact project-local runtime; global registry и исполняемый Codex не используются."""
     project = checked_directory(target, owned=True)
     runtime = load_project_installation(project)
+    binding = distribution._load_project_binding(project / ".agent-fabric/fabric-binding.json")
+    if "codex" not in distribution.binding_clients(binding):
+        raise ValueError("Codex is not bound to this project")
     home = Path(runtime["fabric_home"])
     distribution._validate_installed_release(home, runtime["fabric_release"])
     manifest = home / "releases" / runtime["fabric_release"] / "release-manifest.json"
@@ -333,6 +336,10 @@ def codex_project_status(target: str | Path) -> dict[str, Any]:
         "file_installation": "absent", "desktop_discovery": "unverified", "claim_restore": "unverified",
     }
     try:
+        project = checked_directory(target, owned=True)
+        binding = distribution._load_project_binding(project / ".agent-fabric/fabric-binding.json")
+        if "codex" not in distribution.binding_clients(binding):
+            return report
         project, runtime, manifest_hash = _runtime(target)
         if os.path.lexists(project / ".agent-fabric/codex-migration.json"):
             report.update({"file_installation": "incomplete", "pending_migration": ".agent-fabric/codex-migration.json"})

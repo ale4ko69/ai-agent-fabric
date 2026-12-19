@@ -381,7 +381,8 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_install = project_sub.add_parser("install", help="Install an isolated project runtime without client activation")
     project_install.add_argument("target")
     project_install.add_argument("--source", required=True)
-    project_install.add_argument("--client", required=True, choices=("codex",))
+    project_install.add_argument("--client", required=True, choices=("codex", "copilot"))
+    project_install.add_argument("--also-client", choices=("codex", "copilot"))
     project_install_mode = project_install.add_mutually_exclusive_group(required=True)
     project_install_mode.add_argument("--preview", action="store_true")
     project_install_mode.add_argument("--apply", action="store_true")
@@ -976,8 +977,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             parser.error("--expected-preview-sha256 is valid only with --apply")
         try:
             result = (
-                install_project(args.target, args.source, args.client, expected_preview_sha256=args.expected_preview_sha256)
-                if args.apply else project_install_preview(args.target, args.source, args.client)
+                install_project(args.target, args.source, args.client,
+                                expected_preview_sha256=args.expected_preview_sha256, also_client=args.also_client)
+                if args.apply else project_install_preview(args.target, args.source, args.client, also_client=args.also_client)
             )
         except (OSError, ValueError) as error:
             parser.error(str(error))

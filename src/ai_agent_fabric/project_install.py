@@ -97,7 +97,7 @@ def _check_case_alias(path: Path) -> None:
         raise FileExistsError(f"Case-ambiguous project installation path: {path}")
 
 
-def _existing_contracts(project: Path, client: str, version: str) -> dict[str, bytes]:
+def _existing_contracts(project: Path, clients: tuple[str, ...], version: str) -> dict[str, bytes]:
     from .codex_project import PENDING, RECEIPT
 
     state = project / ".agent-fabric"
@@ -128,8 +128,8 @@ def _existing_contracts(project: Path, client: str, version: str) -> dict[str, b
         preserved[relative] = data
     binding = json.loads(preserved[".agent-fabric/fabric-binding.json"])
     capabilities = json.loads(preserved[".agent-fabric/config/capabilities.json"])
-    if binding["client"] != client or binding["fabric_release"] != version:
-        raise ValueError("Existing project binding must match the selected client and release")
+    if distribution.binding_clients(binding) != clients or binding["fabric_release"] != version:
+        raise ValueError("Existing project binding must match the selected clients and release")
     if (
         binding["profile"] != ".agent-fabric/profile.json"
         or binding["project_overlay"] != ".agent-fabric/project-overlay.md"
@@ -179,7 +179,25 @@ def _snapshot(source: Path, release_prefix: str) -> tuple[dict[str, bytes], set[
     return files, directories
 
 
-def _plan(target: str | Path, source_root: str | Path, client: str) -> tuple[dict[str, Any], dict[str, bytes]]:
+def _project_agent_assets(
+    files: dict[str, bytes], prefix: str, profiles: dict[str, Any],
+) -> dict[str, bytes]:
+    from . import codex_project, copilot_project
+
+    companions = {
+        persona: files[f"{prefix}/docs/agents/{persona}.md"]
+        for persona in codex_project.PERSONAS.values()
+    }
+    return {
+        f"{prefix}/{adapter.AGENT_DIRECTORY}/{persona}.{extension}": data
+        for adapter, extension in ((codex_project, "toml"), (copilot_project, "agent.md"))
+        for persona, data in adapter.render_project_agents(profiles, companions).items()
+    }
+
+
+def _plan(
+    target: str | Path, source_root: str | Path, client: str, *, also_client: str | None = None,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Подготовить все проверяемые байты, включая manifest/index/launcher, без записи.
 
     created_at — фиксированная эпоха воспроизводимой сборки, не время установки.
@@ -189,8 +207,11 @@ def _plan(target: str | Path, source_root: str | Path, client: str) -> tuple[dic
     """
     project = checked_directory(target, owned=True)
     source = checked_directory(source_root)
-    if client != "codex":
-        raise ValueError("Project runtime installation currently requires --client codex")
+    if client not in {"codex", "copilot"} or (
+        also_client is not None and {client, also_client} != {"codex", "copilot"}
+    ):
+        raise ValueError("Project runtime requires Codex, Copilot, or both different clients")
+    clients = (client,) if also_client is None else (client, also_client)
     environment = detect_environment()
     detected_client = detect_client(project)
     if not distribution._source_owns_installer(source):
@@ -200,7 +221,7 @@ def _plan(target: str | Path, source_root: str | Path, client: str) -> tuple[dic
     distribution._validate_version(version)
     if not _portable_component(version):
         raise ValueError("Unsafe release identity")
-    preserved = _existing_contracts(project, client, version)
+    preserved = _existing_contracts(project, clients, version)
     source_digest = distribution.release_source_digest(source)
     prefix = f"{RUNTIME_DIRECTORY}/releases/{version}"
     files, directories = _snapshot(source, prefix)
@@ -214,20 +235,16 @@ def _plan(target: str | Path, source_root: str | Path, client: str) -> tuple[dic
         ".agent-fabric/config/work-tracking.json": default_config(),
         ".agent-fabric/config/model-routing.json": default_routing(),
         ".agent-fabric/fabric-binding.json": {
-            "schema_version": 1, "fabric_release": version, "client": client,
+            "schema_version": 2 if also_client else 1, "fabric_release": version, "client": client,
             "profile": ".agent-fabric/profile.json",
             "project_overlay": ".agent-fabric/project-overlay.md", "enabled_packs": [],
+            **({"clients": list(clients)} if len(clients) == 2 else {}),
         },
     }
     distribution.validate_project_binding(contracts[".agent-fabric/fabric-binding.json"])
     files.update({path: _json_bytes(value) for path, value in contracts.items()})
     # Dormant project adapter assets входят в immutable release; client links создаются отдельно.
-    from .codex_project import AGENT_DIRECTORY, PERSONAS, render_project_agents
-    rendered = render_project_agents(
-        contracts[f"{prefix}/core/agent-profiles.json"],
-        {persona: files[f"{prefix}/docs/agents/{persona}.md"] for persona in PERSONAS.values()},
-    )
-    files.update({f"{prefix}/{AGENT_DIRECTORY}/{persona}.toml": data for persona, data in rendered.items()})
+    files.update(_project_agent_assets(files, prefix, contracts[f"{prefix}/core/agent-profiles.json"]))
     files[".agent-fabric/project-overlay.md"] = (
         "# Project overlay\n\n"
         "Project runtime only; client activation is none. Add project-specific rules here.\n"
@@ -269,7 +286,7 @@ def _plan(target: str | Path, source_root: str | Path, client: str) -> tuple[dic
         "schema_version": 1, "mode": "project-runtime",
         "project_root": str(project), "source_root": str(source),
         "fabric_home": str(home), "fabric_release": version,
-        "client": client, "client_activation": "none",
+        "client": client, "clients": list(clients), "client_activation": "none",
         "source_sha256": source_digest,
         "file_sha256": file_hashes,
         "snapshot_sha256": _digest(file_hashes),
@@ -296,9 +313,11 @@ def _plan(target: str | Path, source_root: str | Path, client: str) -> tuple[dic
     return plan, {name: data for name, data in files.items() if name not in preserved}
 
 
-def project_install_preview(target: str | Path, source: str | Path, client: str) -> dict[str, Any]:
+def project_install_preview(
+    target: str | Path, source: str | Path, client: str, *, also_client: str | None = None,
+) -> dict[str, Any]:
     """Показать хеши точных подготовленных байтов и отдельно БД/receipt без SQLite и записи."""
-    return _plan(target, source, client)[0]
+    return _plan(target, source, client, also_client=also_client)[0]
 
 
 def _write_new(project: Path, relative: str, data: bytes) -> None:
@@ -311,14 +330,15 @@ def _write_new(project: Path, relative: str, data: bytes) -> None:
 
 
 def install_project(
-    target: str | Path, source: str | Path, client: str, *, expected_preview_sha256: str,
+    target: str | Path, source: str | Path, client: str, *,
+    expected_preview_sha256: str, also_client: str | None = None,
 ) -> dict[str, Any]:
     """Проверить заново построенный план до mkdir и записать его точные байты.
 
     Только SQLite и receipt создаются после публикации подготовленных файлов:
     их пути согласованы preview, но их байты не входят в file_sha256.
     """
-    plan, files = _plan(target, source, client)
+    plan, files = _plan(target, source, client, also_client=also_client)
     if not isinstance(expected_preview_sha256, str) or not DIGEST_PATTERN.fullmatch(expected_preview_sha256) or expected_preview_sha256 != plan["preview_sha256"]:
         raise ValueError("Preview digest is stale or invalid; review a fresh preview")
     project = Path(plan["project_root"])
@@ -384,7 +404,7 @@ def validate_project_installation(record: dict[str, Any]) -> None:
     }
     if not isinstance(record, dict) or set(record) != fields:
         raise ValueError("Project installation must use the declared object shape")
-    if type(record["schema_version"]) is not int or record["schema_version"] != 1 or record["mode"] != "project-runtime" or record["client"] != "codex" or record["client_activation"] != "none":
+    if type(record["schema_version"]) is not int or record["schema_version"] != 1 or record["mode"] != "project-runtime" or record["client"] not in ("codex", "copilot") or record["client_activation"] != "none":
         raise ValueError("Invalid project runtime identity or activation")
     for field in ("source_sha256", "preview_sha256"):
         if not isinstance(record[field], str) or not DIGEST_PATTERN.fullmatch(record[field]):
