@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .guards import guard_definition
-from .memory import _persist_guard_failure, advance_task_step, record_guard_retry_success, resolve_guard_failure, restore
+from .memory import _persist_guard_failure, advance_task_step, record_guard_retry_success, resolve_guard_failure, restore, socrates_write_scope
 
 
 def record_guard_failure(
@@ -60,12 +60,14 @@ def resolve_guard(
 
 
 def record_harness_signal(
-    project_root: Path, category: str, task_id: str | None = None, artifact: str | None = None
+    project_root: Path, category: str, task_id: str | None = None, artifact: str | None = None,
+    *, thread_id: str | None = None,
 ) -> dict[str, str | None]:
     """Socrates-only entry point for behavioural retrospective signals."""
     from .harness import _record_signal
 
-    return _record_signal(project_root, category, task_id, artifact)
+    with socrates_write_scope(project_root, task_id, thread_id):
+        return _record_signal(project_root, category, task_id, artifact)
 
 
 def diagnose(project_root: Path, session_id: str) -> dict[str, Any]:

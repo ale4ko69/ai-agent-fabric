@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from .gates import load_gates, validate_checkpoint
 from .socrates import record_guard_failure
-from .memory import mark_guard_trace_delivered, pending_guard_traces, pending_requests, pending_results, require_current_schema, restore
+from .memory import mark_guard_trace_delivered, pending_guard_traces, pending_requests, pending_results, require_current_schema, restore, socrates_write_scope
 from .task_specs import package_path
 from .distribution import default_fabric_home, project_status, release_path
 from .project_state import state_path
@@ -92,6 +92,7 @@ def record_checkpoint(
     session_id: str | None = None,
     failure_id: str | None = None,
     failure_artifact: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate a gate; a genuine validation failure becomes its Socrates Guard."""
     root = project_root.resolve()
@@ -111,11 +112,13 @@ def record_checkpoint(
         if not all(isinstance(value, str) and value for value in (session_id, failure_id, failure_artifact)):
             raise
         failure = record_guard_failure(
-            root, session_id, failure_id, failure_id, "checkpoint", failure_artifact, home
+            root, session_id, failure_id, failure_id, "checkpoint", failure_artifact, home,
+            thread_id=thread_id,
         )
         flush_guard_traces(root)
         return {"checkpoint": {"gate": gate_id, "status": "failed", "reason": str(error)}, "failure": failure["failure"]}
-    _append_trace(root, {"kind": "gate-checkpoint", **checkpoint})
+    with socrates_write_scope(root, session_id, thread_id):
+        _append_trace(root, {"kind": "gate-checkpoint", **checkpoint})
     return checkpoint
 
 

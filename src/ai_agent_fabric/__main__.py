@@ -19,7 +19,7 @@ from .maintenance import apply_candidate, candidate_digest, inspect_operation, p
 from .socrates import diagnose
 from .entrypoints import archive_completed_task, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
-from .memory import guard_retry_abandon
+from .memory import guard_retry_abandon, socrates_write_scope
 from .socrates import record_guard_failure, record_guard_retry_success, record_harness_signal, resolve_guard, transition_step
 from .project_install import install_project, project_install_preview, restrict_runtime_command
 from .project_update import project_update_preview as project_only_update_preview, project_recovery_preview, update_project_only, repair_project_only, rollback_project_only
@@ -202,6 +202,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_signal.add_argument("target", type=Path)
     socrates_signal.add_argument("--category", required=True, choices=("user-correction", "agent-drift", "missed-instruction", "scope-violation", "memory-gap", "repeated-failure", "security-concern", "friction"))
     socrates_signal.add_argument("--task-id")
+    socrates_signal.add_argument("--thread-id", help="Current Socrates chat ID for a task-local signal")
     socrates_signal.add_argument("--artifact", help="Optional safe project-relative evidence artifact reference")
     socrates_signal.add_argument("--home", type=Path, default=default_fabric_home())
     socrates_signal.add_argument("--json", action="store_true")
@@ -277,6 +278,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     harness_checkpoint.add_argument("--gate", required=True)
     harness_checkpoint.add_argument("--evidence", required=True, help="JSON list of evidence names, never secret values")
     harness_checkpoint.add_argument("--session", required=True, help="Task-local Socrates session that owns this gate")
+    harness_checkpoint.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     harness_checkpoint.add_argument("--failure-id", help="Stable idempotency key required if the checkpoint fails")
     harness_checkpoint.add_argument("--failure-artifact", help="Existing evidence artifact required if the checkpoint fails")
     harness_checkpoint.add_argument("--home", type=Path, default=default_fabric_home())
@@ -305,6 +307,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     harness_digest.add_argument("--home", type=Path, default=default_fabric_home())
     harness_digest.add_argument("--json", action="store_true")
     harness_apply = harness_sub.add_parser("maintenance-apply", help="Apply one approved maintenance text edit after conflict checks", description="Requires a bound project, enabled policy, current approved task and a candidate digest in its approved specification. Applies one existing project-local text file after a preimage check; executes no commands or delivery. Concurrent-write checks are not atomic compare-and-swap.", epilog="Preview the candidate first. On conflict, preserve the target and agree on a resolution.")
+    harness_apply.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     harness_apply.add_argument("target", type=Path)
     harness_apply.add_argument("--task-id", required=True)
     harness_apply.add_argument("--candidate", type=Path, required=True)
@@ -518,11 +521,12 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_init.add_argument("--require-empty", action="store_true", help="Require an existing empty local folder before preview or binding")
     args = parser.parse_args()
 
-    def task_writer_thread() -> str | None:
+    def task_writer_thread(*, task_local: bool = True) -> str | None:
         binding = require_bound_project(args.target, args.home)
-        if len(binding["clients"]) > 1 and not args.thread_id:
+        if task_local and len(binding["clients"]) > 1 and not args.thread_id:
             parser.error("--thread-id is required for a task write in a multi-client project")
         return args.thread_id
+
     if project_runtime is not None:
         try:
             restrict_runtime_command(args, project_runtime)
@@ -668,8 +672,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = archive_completed_task(args.target.resolve(), args.session, args.reason, thread_id=task_writer_thread())
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "signal":
-        require_bound_project(args.target, args.home)
-        result = record_harness_signal(args.target, args.category, args.task_id, args.artifact)
+        result = record_harness_signal(
+            args.target, args.category, args.task_id, args.artifact,
+            thread_id=task_writer_thread(task_local=args.task_id is not None),
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "secret" and args.secret_command == "prompt":
         preview = secret_entry_preview(args.target, args.destination, args.label, args.home)
@@ -733,7 +739,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         snapshot = resume_snapshot(args.target, args.task_id)
         print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else snapshot)
     elif args.command == "harness" and args.harness_command == "checkpoint":
-        require_bound_project(args.target, args.home)
+        thread_id = task_writer_thread()
         if bool(args.failure_id) != bool(args.failure_artifact):
             parser.error("--failure-id and --failure-artifact must be supplied together")
         try:
@@ -743,6 +749,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = record_checkpoint(
             args.target, args.gate, evidence, args.home,
             session_id=args.session, failure_id=args.failure_id, failure_artifact=args.failure_artifact,
+            thread_id=thread_id,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "harness" and args.harness_command == "health":
@@ -757,7 +764,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         report = retrospective_input(args.target)
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else report)
     elif args.command == "harness" and args.harness_command in {"maintenance-digest", "maintenance-preview", "maintenance-apply"}:
-        require_bound_project(args.target, args.home)
+        apply = args.harness_command == "maintenance-apply"
+        if apply:
+            thread_id = task_writer_thread()
+        else:
+            require_bound_project(args.target, args.home)
         root = args.target.resolve()
         candidate_path = args.candidate if args.candidate.is_absolute() else root / args.candidate
         try:
@@ -768,8 +779,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             candidate = parse_candidate(resolved.read_text(encoding="utf-8"))
             if args.harness_command == "maintenance-digest":
                 report = candidate_digest(candidate)
+            elif apply:
+                with socrates_write_scope(root, args.task_id, thread_id):
+                    report = apply_candidate(root, args.task_id, candidate)
             else:
-                report = (apply_candidate if args.harness_command == "maintenance-apply" else preview_candidate)(root, args.task_id, candidate)
+                report = preview_candidate(root, args.task_id, candidate)
         except (OSError, ValueError, PermissionError) as error:
             parser.error(str(error))
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else report)

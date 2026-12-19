@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import json
 import hashlib
 import re
@@ -498,6 +499,27 @@ def _require_socrates_owner(
         raise PermissionError("This operation requires a claimed separate Socrates chat")
     if thread_id is not None and chat["thread_id"] != thread_id:
         raise PermissionError("This operation requires the current Socrates chat for this task")
+
+
+@contextmanager
+def socrates_write_scope(
+    project_root: Path, session_id: str | None, thread_id: str | None,
+) -> Iterator[None]:
+    """Keep the ownership check valid during a task-local write outside SQLite."""
+    if thread_id is None:
+        yield
+        return
+    if session_id is None:
+        raise ValueError("A task ID is required when providing a Socrates chat ID")
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _require_socrates_owner(connection, session_id, thread_id)
+            yield
+    finally:
+        connection.close()
 
 
 def _derive_task_action(connection: sqlite3.Connection, session_id: str, *, project_root: Path | None = None) -> dict[str, Any]:

@@ -217,6 +217,32 @@ class CodexProjectTest(unittest.TestCase):
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assertTrue(json.loads(allowed.stdout)["dispatched"])
 
+    def test_dual_binding_rejects_task_trace_writes_from_a_stale_chat(self) -> None:
+        task = "shared-trace"
+        start_task(self.project, "Shared trace", "small-bug", task)
+        claim_socrates_chat(self.project, task, "current-chat")
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+        harness = self.project / ".agent-fabric/harness"
+        choices = (
+            ("signals.jsonl", "socrates", "signal", str(self.project), "--task-id", task, "--category", "friction"),
+            ("trace.jsonl", "harness", "checkpoint", str(self.project), "--session", task, "--gate", "intake",
+             "--evidence", '["task-classification", "task-state"]'),
+        )
+        for filename, *command in choices:
+            with self.subTest(command=command[1]):
+                output = harness / filename
+                before = output.read_bytes() if output.is_file() else b""
+                result = self.launcher(*command, "--thread-id", "stale-chat", "--json")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("current Socrates chat", result.stderr)
+                self.assertEqual(output.read_bytes() if output.is_file() else b"", before)
+                result = self.launcher(*command, "--thread-id", "current-chat", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(output.read_bytes().splitlines()), len(before.splitlines()) + 1)
+
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)
         record = {key: preview[key] for key in ("schema_version", "mode", "client", "project_root", "fabric_release", "release_manifest_sha256", "format_revision", "preview_sha256", "directories", "links", "desktop_discovery", "claim_restore")}
