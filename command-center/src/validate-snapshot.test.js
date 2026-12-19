@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {exportFreshness, nextFreshnessDelay, validSnapshot} from './validate-snapshot.js';
+import {exportFreshness, nextFreshnessDelay, taskAdapter, validSnapshot} from './validate-snapshot.js';
 
 const unavailable = () => ({status:'unsupported', observed_at:null, data:null, reason:'unsupported'});
 const source = data => ({status:'available', observed_at:'2026-01-01T00:00:00Z', data, reason:null});
@@ -15,6 +15,21 @@ test('accepts supported empty data and unsupported sources', () => {
   assert.equal(validSnapshot(s), true);
   s.sources.lifecycle=source([]);
   assert.equal(validSnapshot(s), true);
+});
+test('displays each recorded adapter without guessing from the project client', () => {
+  const s=snapshot(), legacy={task_id:'legacy', status:'active', next_action:'review', recorded_at:null};
+  const lifecycle=s.sources.lifecycle=source([
+    {...legacy, task_id:'one', adapter:'copilot'},
+    {...legacy, task_id:'two', adapter:'codex'},
+    legacy,
+  ]);
+  assert.equal(validSnapshot(s), true);
+  assert.equal(taskAdapter(lifecycle, 'one'), 'GitHub Copilot');
+  assert.equal(taskAdapter(lifecycle, 'two'), 'Codex');
+  assert.equal(taskAdapter(lifecycle, 'legacy'), null);
+  assert.equal(taskAdapter(lifecycle, 'unclaimed'), null);
+  lifecycle.data[0].adapter='unrecognized-client';
+  assert.equal(validSnapshot(s), false);
 });
 test('accepts bounded signal data and rejects malformed signal snapshots', () => {
   const s=snapshot(), harness={snapshot_start:0,snapshot_end:10,snapshot_sha256:'a'.repeat(64),generated_at:'2026-01-01T00:00:00Z'};

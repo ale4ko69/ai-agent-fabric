@@ -1,8 +1,10 @@
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ from ai_agent_fabric import codex_project, distribution, project_install
 from ai_agent_fabric.entrypoints import observe_tasks, restore_task, start_task
 from ai_agent_fabric.memory import claim_socrates_chat, record, transfer_socrates_chat
 from ai_agent_fabric.socrates import transition_step
+from ai_agent_fabric.task_export_contract import collect
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -298,6 +301,11 @@ class CodexProjectTest(unittest.TestCase):
         binding.update(schema_version=2, clients=["codex", "copilot"])
         binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
         before = restore_task(self.project, task)["memory"]
+        def exported_adapter() -> str | None:
+            with closing(sqlite3.connect(self.project / ".agent-fabric/memory.db")) as connection:
+                return collect(connection, {task: f"docs/specs/active/{task}"})["lifecycle"][0]["adapter"]
+
+        self.assertEqual(exported_adapter(), "codex")
         command = ("socrates", "transfer", str(self.project), "--session", task,
                    "--from-thread-id", "codex-test-chat", "--to-thread-id", "copilot-test-chat",
                    "--to-client", "copilot", "--json")
@@ -314,6 +322,7 @@ class CodexProjectTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fresh preview"):
             transfer_socrates_chat(*args, expected=changed_action)
         transfer_socrates_chat(*args, expected=preview)
+        self.assertEqual(exported_adapter(), "copilot")
         after = restore_task(self.project, task)["memory"]
         self.assertEqual(after["lifecycle"], before["lifecycle"])
         self.assertEqual(after["steps"], before["steps"])

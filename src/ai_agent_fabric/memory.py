@@ -122,10 +122,10 @@ CREATE TABLE IF NOT EXISTS task_lifecycles (
 CREATE TABLE IF NOT EXISTS socrates_chats (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   thread_id TEXT UNIQUE,
-  client TEXT CHECK(client IN ('codex', 'copilot', 'claude')),
   status TEXT NOT NULL CHECK(status IN ('awaiting-claim', 'claimed')),
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  claimed_at TEXT
+  claimed_at TEXT,
+  client TEXT CHECK(client IN ('codex', 'copilot', 'claude'))
 );
 CREATE TABLE IF NOT EXISTS task_steps (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

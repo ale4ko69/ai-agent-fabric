@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from unittest.mock import patch
 
-from ai_agent_fabric.memory import SCHEMA
+from ai_agent_fabric.memory import MEMORY_SCHEMA_VERSION, SCHEMA
 from ai_agent_fabric.project_task_export import export_project, _require_git_exclusion
 from ai_agent_fabric.environment import detect_environment
 from ai_agent_fabric.project_install import project_install_preview, install_project
@@ -74,9 +74,10 @@ class ProjectTaskExportTests(unittest.TestCase):
             state.mkdir()
             db = sqlite3.connect(state / 'memory.db')
             db.executescript(SCHEMA)
-            db.execute('PRAGMA user_version=16')
+            db.execute(f'PRAGMA user_version={MEMORY_SCHEMA_VERSION}')
             db.execute("INSERT INTO sessions(id,title) VALUES ('one','One')")
             db.execute("INSERT INTO task_lifecycles(session_id,task_package,status,next_action) VALUES ('one','specs/active/one','active','review')")
+            db.execute("INSERT INTO socrates_chats(session_id,thread_id,status,client) VALUES ('one','private-chat-id','claimed','copilot')")
             db.commit()
             db.close()
             release = Path(__file__).resolve().parents[1]
@@ -88,6 +89,7 @@ class ProjectTaskExportTests(unittest.TestCase):
             self.assertEqual(report['status'], 'exported')
             with project_state_handle(root) as handle:
                 binding, raw = read_store(handle)
+            self.assertNotIn(b'private-chat-id', raw)
             parsed = parse_export(raw, binding, datetime.now(timezone.utc))
             self.assertEqual(parsed['lifecycle'][0]['next_action'], 'review')
             self.assertEqual(parsed['freshness'], 'fresh')
@@ -103,6 +105,7 @@ class ProjectTaskExportTests(unittest.TestCase):
                 snapshot = project_data(root)
             self.assertEqual(snapshot['sources']['lifecycle']['status'], 'available')
             self.assertEqual(snapshot['sources']['lifecycle']['data'][0]['next_action'], 'review')
+            self.assertEqual(snapshot['sources']['lifecycle']['data'][0]['adapter'], 'copilot')
 
 
 if __name__ == '__main__':
