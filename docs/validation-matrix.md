@@ -30,6 +30,29 @@ release claims those host rows.
   Python itself, so a Windows host with unavailable WSL is not forced through a Bash
   launcher for a Python-only check.
 
+### Bounded multi-client source batch
+
+Run the approved checks from the trusted Fabric source checkout:
+
+```text
+python -B scripts/run-tests.py --batch multi-client --output-dir <local-dir> --timeout 90
+python -B scripts/run-tests.py --rerun <previous-summary.json> --output-dir <local-dir> --timeout 90
+```
+
+The output directory must already exist. Use a local location outside tracked
+source. The runner only executes built-in check groups, with up to two checks
+running at a time. It does not execute commands from a project profile. The
+batch deadline is shared, and snapshot export checks wait for a successful
+Command Center snapshot contract check. A timeout or missing executable is
+reported, not treated as a pass.
+
+The versioned JSON summary includes statuses, counts when reported by the test
+runner, exit codes, elapsed time, and local log paths. Full output is retained in
+the per-run directory. A focused rerun from the same checkout retries failed or
+blocked groups; passed groups are marked `reused`, not executed again. A focused
+rerun is not a fresh pass of the entire batch, and neither mode substitutes for
+actual Codex and Copilot client acceptance.
+
 ## Host rows
 
 Run the common lifecycle for each available host:

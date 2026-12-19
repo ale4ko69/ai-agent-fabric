@@ -21,6 +21,7 @@ TRACE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 TRACE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 TRACE_STRING_FIELDS = {"kind", "gate", "transition", "task_id", "actor", "status", "idempotency_key"}
 TRACE_LIST_FIELDS = {"required_evidence", "supplied_evidence", "artifacts"}
+TOOL_FIRST_SIGNAL_CATEGORIES = {"repeated-deterministic-work", "duplicate-script", "redundant-validation"}
 RETROSPECTIVE_SIGNAL_CATEGORIES = {
     "user-correction",
     "agent-drift",
@@ -30,7 +31,7 @@ RETROSPECTIVE_SIGNAL_CATEGORIES = {
     "repeated-failure",
     "security-concern",
     "friction",
-}
+} | TOOL_FIRST_SIGNAL_CATEGORIES
 SECRET_VALUE_PATTERNS = (
     re.compile(r"(?:^|[^a-z0-9])(sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|xox[baprs]-[a-z0-9-]{10,}|akia[0-9a-z]{16})(?:$|[^a-z0-9])", re.IGNORECASE),
     re.compile(r"eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}", re.IGNORECASE),
@@ -169,6 +170,12 @@ def retrospective_input(project_root: Path) -> dict[str, Any]:
             "write_policy": "Do not edit instructions, profiles, workflow, or global Fabric from this input. Kepler and a human must review proposals first.",
         },
     }
+    if any(signal["category"] in TOOL_FIRST_SIGNAL_CATEGORIES for signal in signals):
+        report["instructions"]["tool_first"] = (
+            "Compare the referenced evidence with the shared tool catalog and project profile. "
+            "Distinguish justified repeats from redundant work and propose one bounded reusable tool or focused rerun. "
+            "Report only observed savings; do not change policy or enable new permissions."
+        )
     if "maintenance" in load_capabilities(root)["enabled_packs"]:
         config = retrospective_config(root)
         report["maintenance_context"] = {

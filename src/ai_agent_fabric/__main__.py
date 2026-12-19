@@ -208,9 +208,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_archive.add_argument("--reason", required=True)
     socrates_archive.add_argument("--home", type=Path, default=default_fabric_home())
     socrates_archive.add_argument("--json", action="store_true")
+    from .harness import RETROSPECTIVE_SIGNAL_CATEGORIES
+
     socrates_signal = socrates_sub.add_parser("signal", help="Record one Socrates-owned Harness signal")
     socrates_signal.add_argument("target", type=Path)
-    socrates_signal.add_argument("--category", required=True, choices=("user-correction", "agent-drift", "missed-instruction", "scope-violation", "memory-gap", "repeated-failure", "security-concern", "friction"))
+    socrates_signal.add_argument("--category", required=True, choices=sorted(RETROSPECTIVE_SIGNAL_CATEGORIES))
     socrates_signal.add_argument("--task-id")
     socrates_signal.add_argument("--thread-id", help="Current Socrates chat ID for a task-local signal")
     socrates_signal.add_argument("--artifact", help="Optional safe project-relative evidence artifact reference")
