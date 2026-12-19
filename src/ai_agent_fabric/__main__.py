@@ -69,6 +69,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     restore = sub.add_parser("restore", help="Resume one bound task's Socrates lifecycle without running project commands", description="Without a selector, list active tasks. With one, restore durable task context; no project command is executed.", epilog="Example: ai-agent-fabric restore /path/to/project my-task --json. Next: reopen the returned Socrates chat and continue its durable step.")
     restore.add_argument("target", type=Path)
     restore.add_argument("task_id", nargs="?", help="Task id, exact title, or one-based number from the restore task list")
+    restore.add_argument("--client", help="Verify that the client reading the task is bound to this project")
     restore.add_argument("--home", type=Path, default=default_fabric_home())
     restore.add_argument("--json", action="store_true")
     observe = sub.add_parser("observe", help="Read independent durable snapshots for explicit task IDs; does not monitor chats")
@@ -540,7 +541,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             result["created"] = start_task(args.target, args.title, args.work_class, args.id, new_product=args.new_product)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "restore":
-        require_bound_project(args.target, args.home)
+        binding = require_bound_project(args.target, args.home)
+        if args.client is not None and args.client not in binding["clients"]:
+            parser.error(f"Client is not bound to this project: {args.client}")
         picker = restore_picker(args.target, args.task_id)
         result = restore_task(args.target, picker["task_id"]) if picker["route"] == "restore" else picker
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)

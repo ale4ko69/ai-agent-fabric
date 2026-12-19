@@ -23,6 +23,7 @@ except ImportError:
 
 from ai_agent_fabric import codex_project, distribution, project_install
 from ai_agent_fabric.entrypoints import restore_task, start_task
+from ai_agent_fabric.memory import claim_socrates_chat
 from ai_agent_fabric.socrates import transition_step
 
 
@@ -148,6 +149,32 @@ class CodexProjectTest(unittest.TestCase):
         invalid = launch("context", "copilot")
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("primary client first", invalid.stderr)
+
+    def test_both_bound_clients_restore_the_same_task_without_taking_ownership(self) -> None:
+        task = "shared-restore"
+        start_task(self.project, "Shared task", "small-bug", task)
+        claim_socrates_chat(self.project, task, "codex-test-chat")
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+        memory = self.project / ".agent-fabric/memory.db"
+        before = memory.read_bytes()
+
+        def restore(client: str) -> subprocess.CompletedProcess:
+            return self.launcher("restore", str(self.project), task, "--client", client, "--json")
+
+        codex, copilot = restore("codex"), restore("copilot")
+        self.assertEqual(codex.returncode, 0, codex.stderr)
+        self.assertEqual(copilot.returncode, 0, copilot.stderr)
+        snapshot = json.loads(copilot.stdout)
+        self.assertEqual(snapshot, json.loads(codex.stdout))
+        self.assertEqual(snapshot["task"]["id"], task)
+        self.assertEqual(snapshot["memory"]["socrates_chat"]["thread_id"], "codex-test-chat")
+        self.assertEqual(memory.read_bytes(), before)
+        unknown = restore("claude")
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("Client is not bound", unknown.stderr)
 
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)

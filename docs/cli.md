@@ -97,6 +97,14 @@ digest, project-relative `files`, `directories`, possible SQLite
 and writes project-owned state under `.agent-fabric`. It publishes any planned
 exclusions in local Git metadata after the final receipt and ownership checks. See [project-only Git policy](global-distribution.md#project-only-git-policy).
 
+Use `--client copilot` for a Copilot-only project runtime. To bind both clients on
+a fresh install, use `--client codex --also-client copilot` (or the reverse)
+on both preview and apply. The first client remains the installation's primary
+client. A dual binding uses schema version 2 with the primary client first in
+`clients`. Both clients use the same pinned release, task packages, SQLite database,
+and project overlay. Installation prepares TOML and Markdown definitions inside the
+release; it does not make Copilot discover them automatically.
+
 After installation, explicitly use:
 
 ```bash
@@ -110,6 +118,13 @@ Existing local workflow CLI operations remain available. Dormant project persona
 profiles are prepared in the release; no Desktop plugin or automatic Socrates handoff
 is supplied.
 `client_activation` is `none`. There is no project-only uninstall command.
+
+`project context <target> --client <client>` and `project agent-context <target>
+--client <client> --role <role>` select a bound client. `restore <target> <task-id>
+--client <client> --json` reads the same durable task snapshot from either client;
+it does not claim or transfer the task. Adding a second adapter to an existing
+installation and transferring task ownership are separate operations, not
+effects of `restore` or editing the example binding.
 
 ### Project-only update and recovery
 
