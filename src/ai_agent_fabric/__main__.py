@@ -118,6 +118,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     guard_failure = guard_sub.add_parser("failure", help="Record one Guard failure and its declared policy outcome", description="Requires a claimed task, a concrete failure and an existing project-local evidence artifact. Records the pinned Guard outcome; it never retries the action.", epilog="Example: ai-agent-fabric guards failure /path/to/project --session my-task --idempotency-key failure-1 --incident-id incident-1 --guard command --artifact docs/specs/active/my-task/evidence/failure.md --json. Next: follow the returned retry, block or escalation.")
     guard_failure.add_argument("target", type=Path)
     guard_failure.add_argument("--session", required=True)
+    guard_failure.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     guard_failure.add_argument("--idempotency-key", required=True)
     guard_failure.add_argument("--incident-id", required=True, help="Stable id for one retry lineage")
     guard_failure.add_argument("--guard", required=True)
@@ -129,6 +130,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_step = socrates_sub.add_parser("step", help="Advance one declared checklist step")
     socrates_step.add_argument("target", type=Path)
     socrates_step.add_argument("--session", required=True)
+    socrates_step.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     socrates_step.add_argument("--step", required=True)
     socrates_step.add_argument("--status", required=True, choices=("in-progress", "done", "skipped"))
     socrates_step.add_argument("--closure-artifact", help="Existing project-relative evidence required for done or skipped")
@@ -171,6 +173,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_resolve_guard = socrates_sub.add_parser("resolve-guard", help="Record owner direction resolving one blocked or escalated Guard")
     socrates_resolve_guard.add_argument("target", type=Path)
     socrates_resolve_guard.add_argument("--session", required=True)
+    socrates_resolve_guard.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     socrates_resolve_guard.add_argument("--failure-key", required=True)
     socrates_resolve_guard.add_argument("--artifact", required=True, help="Existing project-relative evidence for the resolved cause")
     socrates_resolve_guard.add_argument("--owner-direction", required=True, help="Auditable, non-secret owner direction")
@@ -513,6 +516,12 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_init.add_argument("--preview", action="store_true")
     project_init.add_argument("--require-empty", action="store_true", help="Require an existing empty local folder before preview or binding")
     args = parser.parse_args()
+
+    def task_writer_thread() -> str | None:
+        binding = require_bound_project(args.target, args.home)
+        if len(binding["clients"]) > 1 and not args.thread_id:
+            parser.error("--thread-id is required for a task write in a multi-client project")
+        return args.thread_id
     if project_runtime is not None:
         try:
             restrict_runtime_command(args, project_runtime)
@@ -582,7 +591,6 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         snapshot = restore_memory(args.target.resolve(), args.session)
         print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else snapshot)
     elif args.command == "guards" and args.guard_command == "failure":
-        require_bound_project(args.target, args.home)
         result = record_guard_failure(
             args.target.resolve(),
             args.session,
@@ -591,12 +599,15 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             args.guard,
             args.artifact,
             args.home,
+            thread_id=task_writer_thread(),
         )
         flush_guard_traces(args.target)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "step":
-        require_bound_project(args.target, args.home)
-        result = transition_step(args.target.resolve(), args.session, args.step, args.status, args.closure_artifact, args.closure_reason)
+        result = transition_step(
+            args.target.resolve(), args.session, args.step, args.status,
+            args.closure_artifact, args.closure_reason, thread_id=task_writer_thread(),
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "claim":
         require_bound_project(args.target, args.home)
@@ -606,19 +617,19 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     elif args.command == "socrates" and args.socrates_command in {"submit-request", "dispatch-request", "acknowledge-result"}:
         require_bound_project(args.target, args.home)
         project = args.target.resolve()
-        snapshot = restore_memory(project, args.session)
-        chat = snapshot["socrates_chat"] or {}
-        if chat.get("status") != "claimed" or chat.get("thread_id") != args.thread_id:
-            raise PermissionError("Delegation management requires this session's claimed Socrates chat")
         if args.socrates_command == "submit-request":
             request = json.loads(args.request)
             if not isinstance(request, dict) or request.get("session_id") != args.session:
                 raise ValueError("request does not belong to this Socrates session")
-            result = {"submitted": submit_request(project, request)}
+            result = {"submitted": submit_request(project, request, thread_id=args.thread_id)}
         elif args.socrates_command == "dispatch-request":
-            result = {"dispatched": mark_request_dispatched(project, args.key, session_id=args.session)}
+            result = {"dispatched": mark_request_dispatched(
+                project, args.key, session_id=args.session, thread_id=args.thread_id,
+            )}
         else:
-            result = {"acknowledged": acknowledge_result(project, args.key, session_id=args.session)}
+            result = {"acknowledged": acknowledge_result(
+                project, args.key, session_id=args.session, thread_id=args.thread_id,
+            )}
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "approve-mvp":
         require_bound_project(args.target, args.home)
@@ -637,8 +648,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = diagnose(args.target.resolve(), args.session)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "resolve-guard":
-        require_bound_project(args.target, args.home)
-        result = resolve_guard(args.target.resolve(), args.session, args.failure_key, args.artifact, args.owner_direction)
+        result = resolve_guard(
+            args.target.resolve(), args.session, args.failure_key, args.artifact,
+            args.owner_direction, thread_id=task_writer_thread(),
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "guard-retry-success":
         require_bound_project(args.target, args.home)

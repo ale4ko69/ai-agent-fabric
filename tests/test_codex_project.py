@@ -176,6 +176,47 @@ class CodexProjectTest(unittest.TestCase):
         self.assertNotEqual(unknown.returncode, 0)
         self.assertIn("Client is not bound", unknown.stderr)
 
+    def test_dual_binding_requires_current_chat_for_step_and_delegation(self) -> None:
+        task = "shared-writer"
+        start_task(self.project, "Shared writer", "small-bug", task)
+        claim_socrates_chat(self.project, task, "current-chat")
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+        before = restore_task(self.project, task)["memory"]
+
+        def run(command: str, *args: str) -> subprocess.CompletedProcess:
+            return self.launcher("socrates", command, str(self.project), "--session", task, *args, "--json")
+
+        step = ("--step", "intake", "--status", "done", "--closure-artifact",
+                f"docs/specs/active/{task}/tasks.md", "--closure-reason", "Checked intake")
+        missing = run("step", *step)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("--thread-id is required", missing.stderr)
+        stale = run("step", *step, "--thread-id", "stale-chat")
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("current Socrates chat", stale.stderr)
+        request = json.dumps({
+            "idempotency_key": "shared-writer-explore", "session_id": task,
+            "agent": "explore", "task_id": task, "scope_artifact": "tasks.md",
+            "input_artifacts": ["tasks.md"], "required_outputs": ["report.md"],
+        })
+        stale_request = run("submit-request", "--request", request, "--thread-id", "stale-chat")
+        self.assertNotEqual(stale_request.returncode, 0)
+        self.assertIn("current Socrates chat", stale_request.stderr)
+        self.assertEqual(restore_task(self.project, task)["memory"], before)
+
+        current = run("step", *step, "--thread-id", "current-chat")
+        self.assertEqual(current.returncode, 0, current.stderr)
+        current_request = run("submit-request", "--request", request, "--thread-id", "current-chat")
+        self.assertEqual(current_request.returncode, 0, current_request.stderr)
+        denied = run("dispatch-request", "--key", "shared-writer-explore", "--thread-id", "stale-chat")
+        self.assertNotEqual(denied.returncode, 0)
+        allowed = run("dispatch-request", "--key", "shared-writer-explore", "--thread-id", "current-chat")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertTrue(json.loads(allowed.stdout)["dispatched"])
+
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)
         record = {key: preview[key] for key in ("schema_version", "mode", "client", "project_root", "fabric_release", "release_manifest_sha256", "format_revision", "preview_sha256", "directories", "links", "desktop_discovery", "claim_restore")}

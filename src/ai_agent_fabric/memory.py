@@ -462,6 +462,7 @@ def claim_socrates_chat(project_root: Path, session_id: str, thread_id: str) -> 
     try:
         _require_current_schema_connection(connection)
         with connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT thread_id, status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
             if row is None:
                 raise KeyError("Task has no pending Socrates chat")
@@ -484,6 +485,18 @@ def claim_socrates_chat(project_root: Path, session_id: str, thread_id: str) -> 
         return {"thread_id": thread_id, **action}
     finally:
         connection.close()
+
+
+def _require_socrates_owner(
+    connection: sqlite3.Connection, session_id: str, thread_id: str | None,
+) -> None:
+    chat = connection.execute(
+        "SELECT thread_id, status FROM socrates_chats WHERE session_id=?", (session_id,),
+    ).fetchone()
+    if chat is None or chat["status"] != "claimed":
+        raise PermissionError("This operation requires a claimed separate Socrates chat")
+    if thread_id is not None and chat["thread_id"] != thread_id:
+        raise PermissionError("This operation requires the current Socrates chat for this task")
 
 
 def _derive_task_action(connection: sqlite3.Connection, session_id: str, *, project_root: Path | None = None) -> dict[str, Any]:
@@ -578,6 +591,7 @@ def _initial_task_action(connection: sqlite3.Connection, session_id: str) -> dic
 def advance_task_step(
     project_root: Path, session_id: str, step_id: str, status: str,
     closure_artifact: str | None = None, closure_reason: str | None = None,
+    *, thread_id: str | None = None,
 ) -> dict[str, Any]:
     """Socrates-only durable checklist transition; steps may only move forward."""
     if not _safe_identifier(session_id) or not _safe_identifier(step_id) or status not in {"in-progress", "done", "skipped"}:
@@ -597,9 +611,7 @@ def advance_task_step(
         _require_current_schema_connection(connection)
         with connection:
             connection.execute("BEGIN IMMEDIATE")
-            chat = connection.execute("SELECT status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
-            if chat is None or chat["status"] != "claimed":
-                raise PermissionError("task steps require a claimed separate Socrates chat")
+            _require_socrates_owner(connection, session_id, thread_id)
             row = connection.execute(
                 "SELECT rowid, status FROM task_steps WHERE session_id=? AND step_id=?", (session_id, step_id)
             ).fetchone()
@@ -778,7 +790,10 @@ def record(project_root: Path, session_id: str, kind: str, actor: str, summary: 
         connection.close()
 
 
-def submit_request(project_root: Path, request: dict[str, Any], actor: str = "orchestrator") -> bool:
+def submit_request(
+    project_root: Path, request: dict[str, Any], actor: str = "orchestrator", *,
+    thread_id: str | None = None,
+) -> bool:
     """Queue one bounded, project-local delegation request; duplicate retries are harmless."""
     if actor != "orchestrator" or not _valid_request(request):
         raise ValueError("only the orchestrator may submit a valid delegation request")
@@ -786,6 +801,9 @@ def submit_request(project_root: Path, request: dict[str, Any], actor: str = "or
     connection = connect(project_root, create=False)
     try:
         _require_current_schema_connection(connection)
+        if thread_id is not None:
+            connection.execute("BEGIN IMMEDIATE")
+            _require_socrates_owner(connection, request["session_id"], thread_id)
         payload = dict(request)
         if request["agent"] == "plan":
             scope = _require_new_product_mvp_approval(connection, project_root, request["session_id"])
@@ -859,7 +877,10 @@ def _new_product_plan_request_diagnostic(
     return None
 
 
-def mark_request_dispatched(project_root: Path, idempotency_key: str, actor: str = "orchestrator", *, session_id: str | None = None) -> bool:
+def mark_request_dispatched(
+    project_root: Path, idempotency_key: str, actor: str = "orchestrator", *,
+    session_id: str | None = None, thread_id: str | None = None,
+) -> bool:
     """Record one hand-off without changing the request's immutable scope payload."""
     if actor != "orchestrator" or not _safe_identifier(idempotency_key):
         raise ValueError("only the orchestrator may dispatch a safe request identifier")
@@ -875,6 +896,8 @@ def mark_request_dispatched(project_root: Path, idempotency_key: str, actor: str
                 raise KeyError(idempotency_key)
             if session_id is not None and row["session_id"] != session_id:
                 raise ValueError("request does not belong to this Socrates session")
+            if thread_id is not None:
+                _require_socrates_owner(connection, row["session_id"], thread_id)
             if row["status"] == "dispatched":
                 return False
             if row["agent"] == "plan":
@@ -933,7 +956,10 @@ def submit_result(project_root: Path, result: dict[str, Any]) -> bool:
         connection.close()
 
 
-def acknowledge_result(project_root: Path, idempotency_key: str, actor: str = "orchestrator", *, session_id: str | None = None) -> bool:
+def acknowledge_result(
+    project_root: Path, idempotency_key: str, actor: str = "orchestrator", *,
+    session_id: str | None = None, thread_id: str | None = None,
+) -> bool:
     """Atomically persist a queued result and mark it acknowledged by the orchestrator."""
     if actor != "orchestrator" or not _safe_identifier(idempotency_key):
         raise ValueError("only the orchestrator may acknowledge a safe result identifier")
@@ -949,6 +975,8 @@ def acknowledge_result(project_root: Path, idempotency_key: str, actor: str = "o
                 raise KeyError(idempotency_key)
             if session_id is not None and row["session_id"] != session_id:
                 raise ValueError("result does not belong to this Socrates session")
+            if thread_id is not None:
+                _require_socrates_owner(connection, row["session_id"], thread_id)
             if row["status"] == "acknowledged":
                 return False
             payload = json.loads(row["payload_json"])
@@ -1131,6 +1159,7 @@ def _persist_guard_failure(
     guard: str,
     evidence_artifact: str,
     policy: str,
+    *, thread_id: str | None = None,
 ) -> dict[str, Any]:
     """Private Socrates persistence primitive; public callers use socrates.py."""
     if (
@@ -1148,6 +1177,8 @@ def _persist_guard_failure(
         _require_current_schema_connection(connection)
         with connection:
             connection.execute("BEGIN IMMEDIATE")
+            if thread_id is not None:
+                _require_socrates_owner(connection, session_id, thread_id)
             existing = connection.execute(
                 "SELECT failure.idempotency_key, failure.session_id, failure.incident_id, failure.taxonomy, failure.guard, failure.evidence_artifact, "
                 "failure.policy, failure.status, outcome.idempotency_key AS outcome_key, outcome.outcome, outcome.attempt "
@@ -1453,6 +1484,7 @@ def resolve_guard_failure(
     failure_key: str,
     evidence_artifact: str,
     owner_direction: str,
+    *, thread_id: str | None = None,
 ) -> dict[str, Any]:
     """Record an owner-authorized resolution and resume the preserved workflow step."""
     if not all(_safe_identifier(value) for value in (session_id, failure_key)):
@@ -1469,9 +1501,7 @@ def resolve_guard_failure(
         _require_current_schema_connection(connection)
         with connection:
             connection.execute("BEGIN IMMEDIATE")
-            chat = connection.execute("SELECT status FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
-            if chat is None or chat["status"] != "claimed":
-                raise PermissionError("Guard resolution requires a claimed separate Socrates chat")
+            _require_socrates_owner(connection, session_id, thread_id)
             failure = connection.execute(
                 "SELECT guard, incident_id, status FROM guard_failures WHERE idempotency_key=? AND session_id=?",
                 (failure_key, session_id),
