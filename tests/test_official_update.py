@@ -391,3 +391,32 @@ class OfficialTransactionFixtures(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "original trusted --source"):
             self.run_official(command="recover", external_checkout=True)
         self.api.request.assert_not_called()
+
+    def test_missing_preview_receipt_fails_closed_before_apply(self):
+        preview = self.run_official(external_checkout=True)
+        shutil.rmtree(self.cache / "private")
+        before = self.snapshot()
+        with self.assertRaises((FileNotFoundError, OSError, ValueError)):
+            self.run_official(preview=False, digest=preview["preview_sha256"], offline=True,
+                              external_checkout=True)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_recovery_rejects_changed_journal_during_refetch_after_cache_loss(self):
+        preview = self.run_official(external_checkout=True)
+        with patch.object(project_update, "_run_forward", side_effect=OSError("simulated crash")):
+            with self.assertRaisesRegex(OSError, "simulated crash"):
+                self.run_official(preview=False, digest=preview["preview_sha256"], offline=True,
+                                  external_checkout=True)
+        shutil.rmtree(self.cache / "private")
+        journal = self.target / project_update.UPDATE_JOURNAL
+        original = journal.read_bytes()
+        def change_journal(_api, release_id):
+            self.assertEqual(release_id, self.identity["release_id"])
+            journal.write_bytes(original + b" ")
+            return self.identity, self.archive
+        self.verifier.side_effect = change_journal
+        try:
+            with self.assertRaisesRegex(ValueError, "Recovery selection changed"):
+                self.run_official(command="recover", external_checkout=True)
+        finally:
+            journal.write_bytes(original)
