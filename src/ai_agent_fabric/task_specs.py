@@ -583,8 +583,8 @@ def approve_planned_task(project_root: Path, task_id: str, confirmation: str, re
     if reviewed_kepler_sha256 != current_sha256:
         raise ValueError("The reviewed package changed after preview; inspect the new preview and confirm it again")
     expected = f"approve {preview['task_id']} {current_sha256}"
-    if confirmation.strip() != expected:
-        raise ValueError(f"Approval was not confirmed. Type exactly: {expected}")
+    if confirmation.strip() not in {"yes", expected}:
+        raise ValueError("Approval was not confirmed. Review the exact preview and type yes.")
     approval: dict[str, object] = {
         "schema_version": 1,
         "spec_revision": preview["spec_revision"],

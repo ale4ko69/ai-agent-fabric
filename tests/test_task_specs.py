@@ -98,7 +98,11 @@ class TaskSpecsTest(unittest.TestCase):
             kepler_path.write_text(json.dumps(kepler), encoding="utf-8")
             preview = approval_preview(project, "add-account-export")
             digest = str(preview["kepler_verdict_sha256"])
-            approval_path = approve_planned_task(project, "add-account-export", f"approve add-account-export {digest}", digest)
+            with self.assertRaisesRegex(ValueError, "not confirmed"):
+                approve_planned_task(project, "add-account-export", "no", digest)
+            with self.assertRaisesRegex(ValueError, "changed after preview"):
+                approve_planned_task(project, "add-account-export", "yes", "0" * 64)
+            approval_path = approve_planned_task(project, "add-account-export", "yes", digest)
             self.assertTrue(implementation_readiness(project, "add-account-export")["ready"])
 
             approval = json.loads(approval_path.read_text(encoding="utf-8"))

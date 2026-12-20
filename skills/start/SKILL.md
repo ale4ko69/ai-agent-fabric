@@ -9,23 +9,27 @@ Use the canonical global Fabric launcher declared by the installed global bootst
 to preview the exact package first:
 
 ```bash
-<fabric-launcher> start <project-root> --title "<title>" --type <planned|small-bug> --json
+<fabric-launcher> start <project-root> --request-client <actual-client> --title "<title>" --type <planned|small-bug> --json
 ```
 
-Report the returned task id, local package path, and work class. Create it only after
+Use the verified request client (Codex or Copilot); add `--client <bound-client>`
+only for an explicit owner override. Do not infer the request client from the
+project binding. Report the returned task id, local package path, work class and
+selected client. Create it only after
 the user explicitly confirms that preview:
 
 ```bash
-<fabric-launcher> start <project-root> --title "<title>" --type <planned|small-bug> --apply --json
+<fabric-launcher> start <project-root> --request-client <actual-client> --title "<title>" --type <planned|small-bug> --apply --json
 ```
 
 `--apply` creates the package and returns a `socrates_chat_request`; it does **not**
-claim that Socrates is running. Root must create a separate Codex chat with the returned
+claim that Socrates is running. Root must use the same client selection as in the
+reviewed preview and create a separate real chat in that client with the returned
 `chat_title`, pass it the task id and the created chat thread id, and leave task
 implementation to that chat. Root remains responsible for observing it.
 Only that chat may run the returned `socrates_activation` command and become Socrates.
 
-In Codex, use `create_thread` for that separate local project chat. Its initial prompt
+Use only a supported host capability or report the required operator action. The initial prompt
 must identify the role as Socrates, task id, and the rule that it must not begin task
 work before receiving its activation packet. After creation, use the returned thread id
 in the `socrates_activation` packet and deliver that packet to the new chat. Do not

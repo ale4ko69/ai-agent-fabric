@@ -533,7 +533,7 @@ def restrict_runtime_command(args: Any, project_root: Path) -> None:
         raise ValueError("Project runtime launcher is pinned to one release")
     if (args.command == "project" and args.project_command in {"update", "recover"}
             and args.source is None):
-        raise ValueError("Use the trusted installed/global dispatcher outside the target runtime for official update or recovery")
+        raise ValueError("Use an installed dispatcher or independently reviewed updater checkout outside the target runtime")
     allowed = {
         "detect", "detect-client", "preflight", "work", "launch", "start", "restore", "observe",
         "recover-unicode-package", "memory", "guards", "socrates", "secret", "spec", "harness", "project", "publish",

@@ -18,7 +18,7 @@ from .task_specs import approve_planned_task, approval_preview, archive_task, at
 from .harness import close_retrospective, flush_guard_traces, health_report, record_checkpoint, resume_snapshot, retrospective_input
 from .maintenance import apply_candidate, candidate_digest, inspect_operation, preview_candidate, parse_candidate, _safe_path
 from .socrates import coordinate_pending, delivery_control, delivery_phase, diagnose
-from .entrypoints import archive_completed_task, follow_observations, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
+from .entrypoints import archive_completed_task, follow_observations, observe_tasks, recover_unicode_package, restore_picker, restore_task, root_client_selection, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
 from .memory import guard_retry_abandon, socrates_write_scope, transfer_socrates_chat
 from .socrates import record_guard_failure, record_guard_retry_success, record_harness_signal, resolve_guard, transition_step
@@ -30,7 +30,7 @@ from .codex_project import codex_project_preview, codex_project_status, install_
 
 
 def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False,
-         installed_dispatch: bool = False) -> None:
+         installed_dispatch: bool = False, reviewed_updater_root: Path | None = None) -> None:
     # Локальный launcher задаёт scope до разбора аргументов; обычный global CLI не меняется.
     if project_runtime is not None:
         import os
@@ -81,7 +81,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     restore = sub.add_parser("restore", help="Resume one bound task's Socrates lifecycle without running project commands", description="Without a selector, list active tasks. With one, restore durable task context; no project command is executed.", epilog="Example: ai-agent-fabric restore /path/to/project my-task --json. Next: reopen the returned Socrates chat and continue its durable step.")
     restore.add_argument("target", type=Path)
     restore.add_argument("task_id", nargs="?", help="Task id, exact title, or one-based number from the restore task list")
-    restore.add_argument("--client", help="Verify that the client reading the task is bound to this project")
+    for root_command in (start, restore):
+        root_command.add_argument("--request-client", help="Actual client hosting the verified Root request")
+        root_command.add_argument("--client", help="Explicit owner selection of another bound client (does not change saved ownership)")
     restore.add_argument("--home", type=Path, default=default_fabric_home())
     restore.add_argument("--json", action="store_true")
     observe = sub.add_parser("observe", help="Read independent durable snapshots for explicit task IDs; does not monitor chats")
@@ -175,7 +177,13 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     handoff.add_argument("--from-thread-id", required=True)
     handoff.add_argument("--to-thread-id", required=True)
     handoff.add_argument("--to-client", required=True, choices=("codex", "copilot"))
-    handoff.add_argument("--apply", action="store_true", help="Require owner confirmation in an interactive terminal")
+    handoff.add_argument("--apply", action="store_true", help="Apply with an exact chat decision or interactive owner confirmation")
+    handoff.add_argument("--reviewed-preview-sha256")
+    handoff.add_argument("--previewed-at", type=int, help="Copy previewed_at from the exact transfer preview")
+    handoff.add_argument("--decision", choices=("approve", "deny"))
+    handoff.add_argument("--decision-reference", help="Actual unique chat/message reference for the explicit decision")
+    handoff.add_argument("--source-quiescent", action="store_true", help="Attest work stopped, in-flight actions reconciled and restart prevented through transfer")
+    handoff.add_argument("--destination-verified", action="store_true", help="Attest the destination ID was verified in a real fresh visible session")
     handoff.add_argument("--home", type=Path, default=default_fabric_home())
     handoff.add_argument("--json", action="store_true")
     for command, help_text, argument in (
@@ -625,22 +633,31 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         if code:
             raise SystemExit(128 - code if code < 0 else code)
     elif args.command == "start":
-        require_bound_project(args.target, args.home)
+        binding = require_bound_project(args.target, args.home)
+        try:
+            selection = root_client_selection(binding["clients"], args.request_client, args.client)
+        except ValueError as error:
+            parser.error(str(error))
         if args.new_product:
             require_new_product_client(args.target)
+            if selection.get("selected_client", "codex") != "codex":
+                parser.error("New Product requires Codex as the selected client")
         result = start_preview(args.target, args.title, args.work_class, args.id, new_product=args.new_product)
+        if selection:
+            result["client_selection"] = selection
         if args.apply:
-            result["created"] = start_task(args.target, args.title, args.work_class, args.id, new_product=args.new_product)
+            result["created"] = start_task(args.target, args.title, args.work_class, args.id,
+                                           new_product=args.new_product, client_selection=selection)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "restore":
         binding = require_bound_project(args.target, args.home)
-        if args.client is not None and args.client not in binding["clients"]:
-            parser.error(f"Client is not bound to this project: {args.client}")
         try:
+            selection = root_client_selection(binding["clients"], args.request_client, args.client)
             picker = restore_picker(args.target, args.task_id)
+            result = (restore_task(args.target, picker["task_id"], client_selection=selection)
+                      if picker["route"] == "restore" else picker)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-        result = restore_task(args.target, picker["task_id"]) if picker["route"] == "restore" else picker
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "observe":
         require_bound_project(args.target, args.home)
@@ -731,17 +748,23 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             parser.error("Socrates transfer requires a project bound to both Codex and Copilot")
         transfer_args = (args.target.resolve(), args.session, args.from_thread_id, args.to_thread_id, args.to_client)
         try:
-            result = transfer_socrates_chat(*transfer_args)
-            if args.apply:
+            decision_args = {key: getattr(args, key) for key in ("reviewed_preview_sha256", "previewed_at",
+                             "decision", "decision_reference", "source_quiescent", "destination_verified")}
+            if any(value is not None and value is not False for value in decision_args.values()):
+                if not args.apply:
+                    parser.error("Transfer decision flags require --apply")
+                result = transfer_socrates_chat(*transfer_args, **decision_args)
+            else:
+                result = transfer_socrates_chat(*transfer_args)
+            if args.apply and not result["transferred"]:
                 if not sys.stdin.isatty() or not sys.stdout.isatty():
                     parser.error("Socrates transfer --apply requires an interactive owner confirmation")
-                expected = f"transfer {args.session} {args.from_thread_id} {args.to_client} {args.to_thread_id}"
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 prompt = (
-                    "Only proceed after stopping the old chat's work and verifying the real destination session ID. "
-                    f"Type exactly `{expected}`: "
+                    "Confirm the exact preview only after stopping the old chat, reconciling in-flight actions, "
+                    "keeping the old chat quiescent through transfer and verifying the real destination ID. Type yes: "
                 )
-                if input(prompt) != expected:
+                if input(prompt).strip() != "yes":
                     parser.error("Socrates transfer was not confirmed")
                 result = transfer_socrates_chat(*transfer_args, expected=result)
         except (OSError, ValueError, sqlite3.Error, EOFError) as error:
@@ -833,7 +856,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             print(json.dumps(preview, ensure_ascii=False, indent=2))
             reviewed_sha256 = str(preview["kepler_verdict_sha256"])
             confirmation = input(
-                f"Review the package above and type exactly `approve {preview['task_id']} {reviewed_sha256}` to continue: "
+                "Approve the exact reviewed package shown above? Type yes: "
             )
             path = approve_planned_task(args.target, args.task_id, confirmation, reviewed_sha256)
             print(path)
@@ -1095,8 +1118,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         official = args.source is None
         if not official and not project_bootstrap:
             parser.error("Project update and recovery require python -I -S -B scripts/run-fabric.py from trusted source")
-        if official and (project_bootstrap or not installed_dispatch):
-            parser.error("Official update and recovery require a trusted installed launcher outside the target")
+        if not official and reviewed_updater_root is not None:
+            parser.error("--reviewed-updater-sha does not authorize explicit --source")
+        if official and not (installed_dispatch or (project_bootstrap and reviewed_updater_root is not None)):
+            parser.error("Official update and recovery require an installed dispatcher or independently reviewed updater checkout outside the target")
         if args.project_command == "update" and not args.apply and not args.preview:
             if not official:
                 parser.error("Explicit --source requires --preview or --apply")
@@ -1114,7 +1139,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
                 try:
                     result = official_update(args.target, command=args.project_command, preview=args.preview,
                                              repair=getattr(args, "repair", False), digest=args.expected_preview_sha256,
-                                             offline=args.offline_confirmed, runtime_root=installed_runtime(__file__))
+                                             offline=args.offline_confirmed,
+                                             runtime_root=reviewed_updater_root or installed_runtime(__file__),
+                                             **({"external_checkout": True} if reviewed_updater_root is not None else {}))
                 except zipfile.BadZipFile as error:
                     raise ValueError("Invalid official source ZIP") from error
             elif args.project_command == "update":

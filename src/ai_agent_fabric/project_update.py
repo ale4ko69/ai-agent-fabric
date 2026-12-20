@@ -331,7 +331,7 @@ def _source_authority(project, source, official_stage):
     if official_stage is not None:
         from .official_stage import OfficialStage
         if type(official_stage) is not OfficialStage:
-            raise ValueError("Expected an installed official acquisition descriptor")
+            raise ValueError("Expected a verified official acquisition descriptor")
         return official_stage.verify(project, source)
     if not distribution._source_owns_installer(source):
         raise ValueError("Use the source runner belonging to the selected trusted checkout")

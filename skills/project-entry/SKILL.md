@@ -6,19 +6,23 @@ description: Enter or restore this project's pinned Fabric workflow, with explic
 # Project-local Fabric entry
 
 Run only from the verified project root. Use the pinned local launcher, not a global
-Fabric command, plugin, service, or client configuration:
+Fabric command, plugin, service, or client configuration. Verify the client hosting
+the current request from the visible host, not project markers or saved bindings:
 
 ```bash
-python -I -S -B .agent-fabric/runtime/bin/ai-agent-fabric.py project context <project-root> --json
-python -I -S -B .agent-fabric/runtime/bin/ai-agent-fabric.py project codex-status <project-root> --json
+python -I -S -B .agent-fabric/runtime/bin/ai-agent-fabric.py project context <project-root> --client <actual-client> --json
 python -I -S -B .agent-fabric/runtime/bin/ai-agent-fabric.py work <project-root> --json
 ```
 
 For an explicit New Product request, load the pinned `skills/new-product/SKILL.md`
 from the release in the returned context and follow its discovery entry.
 
-Read the returned pinned contracts. For a Codex binding, Root runs the pinned
-launcher `project agent-context <project-root> --role orchestrator --json` and
+Read the returned pinned contracts. In either Codex or Copilot Root, pass
+`--request-client <actual-client>` to `start` and `restore`.
+Pass `--client <bound-client>` only for an explicit owner override. Check the
+returned `socrates_chat_request`: `selected_client` is distinct from `saved_owner`.
+For a Codex request, Root may check `project codex-status` and runs the pinned
+launcher `project agent-context <project-root> --client codex --role orchestrator --json` and
 applies its common instructions at entry under higher-priority contracts. Root
 does not apply the orchestrator-only section: it is for the claimed Socrates chat.
 On lookup failure or ambiguous overlay, stop and report the error before task work.
@@ -36,20 +40,24 @@ report missing client capabilities and do not promise delivery without an observ
 
 ## Explicit transfer
 
-1. Use a supported client tool to create a separate **real Desktop project chat**
-   when the owner has authorized it, or reopen the exact bound chat. If unavailable,
+1. Use a supported client capability to create a separate **real project chat**
+   in the selected client when the owner has authorized it. For a saved owner in
+   that client, reopen only the exact saved chat. If the selected client differs,
+   offer the explicit operator-attested `socrates transfer` described in the pinned
+   `docs/cli.md`; restore itself does not authorize transfer. If unavailable,
    report the actual required owner action. Do not silently use the current
    Root chat, another task's chat, or a native role/subagent named `socrates`.
 2. Transfer the exact task id, pinned project context, applicable
    `docs/agents/socrates.md`, task package and returned activation packet to that
    separate chat. Use the docs path inside the release returned by `project context`.
-3. Obtain that chat's **real Desktop thread ID from an actually available client
+3. Obtain that chat's **real thread or session ID from an actually available client
    identity surface**. Never invent an ID, use a title/agent label as identity,
    guess a conversation URL, or call a nonexistent `create_thread`/reopen API.
 4. Only that separate chat, after verifying the transfer and its actual identity,
    may execute the existing `socrates claim` with the task id and real thread ID.
    Root does not execute this claim on the chat's behalf. On restore, preserve the
-   durable binding and completed steps; never rebind to a different chat. After
+   durable binding and completed steps; never rebind except by a separately
+   approved explicit transfer. After
    claim, and before task work, Socrates runs the pinned launcher `project
    agent-context <project-root> --role orchestrator --json`. Transfer this
    requirement to the real task chat. On error stop; on success report the role
@@ -58,6 +66,20 @@ report missing client capabilities and do not promise delivery without an observ
 5. If identity, creation, or exact reopening is unavailable, **stop**. Report the
    limitation and leave the task awaiting its real Socrates chat. Do not fabricate
    activation or continue implementation in Root.
+
+## Plan decisions
+
+In either Root client, present the exact `spec approve <project> <task> --preview
+--json` and Kepler-reviewed plan. A short explicit reply such as “Approve this plan”
+is sufficient when it refers unambiguously to that preview. On explicit approval,
+use `spec attest-chat-approval` with the preview's `--reviewed-kepler-sha256` and
+the actual `--chat-reference`, not a copied transcript. For an explicit task-scoped
+delegation, use `spec attest-root-delegation` with the actual source chats. Only
+after Root makes its own decision for the exact preview use `spec attest-root-approval`
+with the current grant ID, digest and Root source chat. These are attestations, not
+authenticated identities. Denial, ambiguity, a changed preview, or an invalid grant
+does not authorize approval. Recheck `spec readiness`; approval does not authorize
+chat transfer, updater maintenance, or Publish.
 
 Specialist native agents remain bounded specialists delegated by the claimed Socrates
 chat. The Socrates persona TOML is an instruction companion, not an automatic
