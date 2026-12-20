@@ -35,6 +35,12 @@ class NativeOfficialCacheFixtures(unittest.TestCase):
             self.assertEqual(directory.read_record("receipt.json", 128), b'{"status":"possibly-sent"}')
         self.assertEqual(list(self.target.iterdir()), [])
 
+    def test_real_profile_namespace_is_accepted(self):
+        from ai_agent_fabric.windows_official_cache import anchored_home, profile_home
+
+        with anchored_home(profile_home()) as profile:
+            profile.verify()
+
     def test_native_child_creation_requires_confirmed_durability(self):
         from ai_agent_fabric import windows_official_cache as windows
 
@@ -94,11 +100,13 @@ class NativeOfficialCacheFixtures(unittest.TestCase):
                                            desired_access=0xC0020000, sharing=3,
                                            security_descriptor=descriptor.value)
                     try:
-                        if rejects:
-                            with self.assertRaisesRegex(ValueError, "effective Windows ancestor namespace"):
-                                _namespace_acl(handle, expected)
-                        else:
-                            _namespace_acl(handle, expected)
+                        for profile in (False, True):
+                            with self.subTest(profile=profile, ace=name):
+                                if rejects:
+                                    with self.assertRaisesRegex(ValueError, "effective Windows ancestor namespace"):
+                                        _namespace_acl(handle, expected, profile=profile)
+                                else:
+                                    _namespace_acl(handle, expected, profile=profile)
                     finally:
                         _close(handle)
                 finally:
