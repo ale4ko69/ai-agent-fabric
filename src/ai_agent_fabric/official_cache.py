@@ -248,8 +248,13 @@ def cache_root(*, protected=()):
             existing = stack.enter_context(parent.child(root.name))
             fence(existing)
         if os.name == "nt":
-            parent.sync()  # Reject unsupported metadata durability before creating the cache.
+            # The root is reproducible: loss requires a new preview or an exact
+            # recovery from the project journal. Its existing profile parent may
+            # not support directory flush even when private children do.
+            parent.durable = False
         with parent.child(root.name, create=True) as cache:
+            if os.name == "nt":
+                cache.durable = True
             fence(cache)
             yield cache
 

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -92,6 +93,59 @@ class AcquisitionFixtures(unittest.TestCase):
                                        digest=None, offline=False, runtime_root=Path("trusted-install"))
         self.assertIn('"status": "preview"', output.getvalue())
 
+    @unittest.skipUnless(shutil.which("git"), "Git required for the detached updater fixture")
+    def test_reviewed_runner_checks_pin_and_import_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            runner = root / "scripts/run-fabric.py"
+            runner.parent.mkdir()
+            shutil.copyfile(SOURCE / "scripts/run-fabric.py", runner)
+            package = root / "src/ai_agent_fabric"
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+            module = package / "__main__.py"
+            module.write_bytes(b"def main(**kwargs):\n    print('verified runtime fixture')\n")
+
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "core.autocrlf=false", *args], cwd=root).strip().decode()
+
+            git("init")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-m", "Updater fixture")
+            sha = git("rev-parse", "HEAD")
+
+            def run(pin):
+                return subprocess.run([sys.executable, "-I", "-S", "-B", str(runner), "--reviewed-updater-sha",
+                                       pin, "project", "update", "fixture-target"], cwd=root,
+                                      capture_output=True, text=True, check=False)
+
+            self.assertIn("must be detached", run(sha).stderr)
+            git("checkout", "--detach", sha)
+            self.assertIn("independently reviewed SHA", run("0" * 40).stderr)
+            self.assertEqual(run(sha).stdout.strip(), "verified runtime fixture")
+            extra = root / "src/extra.py"
+            extra.touch()
+            self.assertIn("extra or non-ordinary", run(sha).stderr)
+            extra.unlink()
+            module.write_bytes(b"raise AssertionError('untrusted source executed')\n")
+            refused = run(sha)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("bytes differ", refused.stderr)
+            self.assertNotIn("untrusted source executed", refused.stderr)
+
+    def test_external_no_source_dispatch_requires_reviewed_checkout(self):
+        argv = ["ai-agent-fabric", "project", "update", "fake-target", "--json"]
+        with patch.object(sys, "argv", argv), patch.object(stage, "official_update",
+                return_value={"status": "preview"}) as update, redirect_stderr(StringIO()), redirect_stdout(StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.main(project_bootstrap=True)
+            update.assert_not_called()
+            cli.main(project_bootstrap=True, reviewed_updater_root=Path("reviewed-checkout"))
+        update.assert_called_once_with("fake-target", command="update", preview=True, repair=False,
+                                       digest=None, offline=False, runtime_root=Path("reviewed-checkout"),
+                                       external_checkout=True)
+
     def test_official_update_reports_malformed_http_without_a_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -170,9 +224,11 @@ class OfficialTransactionFixtures(unittest.TestCase):
                 "assets": [{"id": asset, "name": name}
                            for asset, name in zip(ids, (f"ai-agent-fabric-{version}.zip", protocol.META))]}
 
-    def run_official(self, *, command="update", preview=True, digest=None, offline=False, repair=False):
+    def run_official(self, *, command="update", preview=True, digest=None, offline=False, repair=False,
+                     external_checkout=False):
         return stage.official_update(self.target, command=command, preview=preview, repair=repair,
-                                     digest=digest, offline=offline, runtime_root=self.runtime, api=self.api)
+                                     digest=digest, offline=offline, runtime_root=self.runtime, api=self.api,
+                                     external_checkout=external_checkout)
 
     def snapshot(self):
         return {path.relative_to(self.target).as_posix(): None if path.is_dir() else path.read_bytes()
@@ -217,7 +273,7 @@ class OfficialTransactionFixtures(unittest.TestCase):
                 tempfile.TemporaryDirectory() as folder:
             workflow.verify_package(self.archive, self.identity, Path(folder).resolve())
             snapshot.assert_not_called()
-            with self.assertRaisesRegex(ValueError, "incompatible with this trusted installed updater"):
+            with self.assertRaisesRegex(ValueError, "incompatible with this trusted updater"):
                 self.run_official()
         self.assertEqual(self.snapshot(), before)
 
@@ -298,18 +354,25 @@ class OfficialTransactionFixtures(unittest.TestCase):
         self.assertEqual(self.api.pages.call_count, 1)
 
     def test_interrupted_recovery_refetches_only_exact_stage_and_rechecks_receipt(self):
-        preview = self.run_official()
+        with self.assertRaisesRegex(ValueError, "original trusted --source"):
+            self.run_official(command="recover", external_checkout=True)
+        self.api.request.assert_not_called()
+        preview = self.run_official(external_checkout=True)
         with patch.object(project_update, "_run_forward", side_effect=OSError("simulated crash")):
             with self.assertRaisesRegex(OSError, "simulated crash"):
-                self.run_official(preview=False, digest=preview["preview_sha256"], offline=True)
-        shutil.rmtree(preview["source_root"])
+                self.run_official(preview=False, digest=preview["preview_sha256"], offline=True, external_checkout=True)
+        # Simulate loss of the entire reproducible cache, including the receipt.
+        shutil.rmtree(self.cache / "private")
         self.rows.insert(0, self.row(40, "0.1.50", [31, 32]))
         before = self.snapshot()
-        recovery = self.run_official(command="recover")
+        recovery = self.run_official(command="recover", external_checkout=True)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(recovery["source_root"], preview["source_root"])
         self.assertEqual(recovery["official_release"], self.identity)
         self.assertEqual(self.api.pages.call_count, 1)
+        with self.assertRaisesRegex(ValueError, "maintained offline"):
+            self.run_official(command="recover", preview=False, repair=True, digest=recovery["preview_sha256"],
+                              external_checkout=True)
         with self.assertRaisesRegex(ValueError, "Recovery preview changed"):
             self.run_official(command="recover", preview=False, repair=True, offline=True, digest=preview["preview_sha256"])
         self.verifier.side_effect = None
@@ -318,5 +381,42 @@ class OfficialTransactionFixtures(unittest.TestCase):
             self.run_official(command="recover")
         self.verifier.return_value = (self.identity, self.archive)
         result = self.run_official(command="recover", preview=False, repair=True, offline=True,
-                                   digest=recovery["preview_sha256"])
+                                   digest=recovery["preview_sha256"], external_checkout=True)
         self.assertEqual(result["status"], "repaired")
+
+    def test_external_recovery_rejects_local_source_journal_with_guidance(self):
+        journal = self.target / project_update.UPDATE_JOURNAL
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_text('{"plan":{}}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "original trusted --source"):
+            self.run_official(command="recover", external_checkout=True)
+        self.api.request.assert_not_called()
+
+    def test_missing_preview_receipt_fails_closed_before_apply(self):
+        preview = self.run_official(external_checkout=True)
+        shutil.rmtree(self.cache / "private")
+        before = self.snapshot()
+        with self.assertRaises((FileNotFoundError, OSError, ValueError)):
+            self.run_official(preview=False, digest=preview["preview_sha256"], offline=True,
+                              external_checkout=True)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_recovery_rejects_changed_journal_during_refetch_after_cache_loss(self):
+        preview = self.run_official(external_checkout=True)
+        with patch.object(project_update, "_run_forward", side_effect=OSError("simulated crash")):
+            with self.assertRaisesRegex(OSError, "simulated crash"):
+                self.run_official(preview=False, digest=preview["preview_sha256"], offline=True,
+                                  external_checkout=True)
+        shutil.rmtree(self.cache / "private")
+        journal = self.target / project_update.UPDATE_JOURNAL
+        original = journal.read_bytes()
+        def change_journal(_api, release_id):
+            self.assertEqual(release_id, self.identity["release_id"])
+            journal.write_bytes(original + b" ")
+            return self.identity, self.archive
+        self.verifier.side_effect = change_journal
+        try:
+            with self.assertRaisesRegex(ValueError, "Recovery selection changed"):
+                self.run_official(command="recover", external_checkout=True)
+        finally:
+            journal.write_bytes(original)

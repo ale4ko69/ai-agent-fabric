@@ -331,7 +331,7 @@ def _source_authority(project, source, official_stage):
     if official_stage is not None:
         from .official_stage import OfficialStage
         if type(official_stage) is not OfficialStage:
-            raise ValueError("Expected an installed official acquisition descriptor")
+            raise ValueError("Expected a verified official acquisition descriptor")
         return official_stage.verify(project, source)
     if not distribution._source_owns_installer(source):
         raise ValueError("Use the source runner belonging to the selected trusted checkout")
@@ -892,6 +892,19 @@ def official_recovery_receipt(project: Path) -> str:
             if "official_receipt" in record:
                 return record["official_receipt"]
     raise ValueError("No official recovery receipt found; use the original trusted --source for a local update")
+
+
+def official_recovery_selection(project: Path) -> tuple[str, dict, str | None, Path, bytes]:
+    """Read untrusted selection hints; recovery validation remains authoritative."""
+    path = project / (UPDATE_JOURNAL if os.path.lexists(project / UPDATE_JOURNAL) else UPDATE_CLEAN)
+    if not stat.S_ISREG(_check_path(path, owned=True).st_mode):
+        raise ValueError("Recovery selection must be an owned ordinary file")
+    raw = path.read_bytes()
+    data = json.loads(raw)
+    if path.name == Path(UPDATE_JOURNAL).name:
+        plan = data["plan"]
+        return plan["preview_sha256"], plan["official_release"], plan["source_root"], path, raw
+    return data["official_receipt"], data["official_release"], None, path, raw
 
 
 def project_recovery_preview(target: str | Path, source_root: str | Path, *, official_stage=None) -> dict[str, Any]:

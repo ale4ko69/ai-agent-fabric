@@ -254,7 +254,7 @@ def _stage(root, project, identity, archive, receipt):
                 unpack_package(archive, staged, identity)
                 _, _, digest = _release_snapshot(staged.path, staged.path, identity["version"])
                 require(digest == identity["runtime_manifest_sha256"],
-                        "Official runtime manifest is incompatible with this trusted installed updater")
+                        "Official runtime manifest is incompatible with this trusted updater")
                 staged.verify()
                 expected = staged.identity
             if not base.exists("source"):
@@ -271,38 +271,59 @@ def _stage(root, project, identity, archive, receipt):
             yield result
 
 
-def official_update(target, *, command, preview, repair, digest, offline, runtime_root, api=None):
+def official_update(target, *, command, preview, repair, digest, offline, runtime_root, api=None, external_checkout=False):
     from . import project_update as transaction
     from .environment import detect_environment
     from .project_git import _git_path, _worktree_roots
 
     project = checked_directory(target, owned=True)
-    require(not runtime_root.is_relative_to(project), "Use a trusted installed launcher outside the target runtime")
+    require(not runtime_root.is_relative_to(project), "Use a trusted updater outside the target runtime")
     require(preview or (isinstance(digest, str) and DIGEST.fullmatch(digest) and offline),
             "Apply/recovery requires the exact preview digest and maintained offline confirmation")
+    protected = [project]
+    worktrees = []
+    if any(os.path.lexists(path / ".git") for path in (project, *project.parents)):
+        environment = detect_environment()
+        for option in ("--git-dir", "--git-common-dir"):
+            protected.append(checked_directory(_git_path(project, environment, option)))
+        worktrees = [checked_directory(path) for path in _worktree_roots(project, environment)]
+        protected.extend(worktrees)
+    if external_checkout:
+        require(all(not runtime_root.is_relative_to(path) and not path.is_relative_to(runtime_root)
+                    for path in protected),
+                "Reviewed updater checkout must be separate from the target and its Git worktrees")
+    else:
+        protected.append(runtime_root.parent.parent)
+    protected.append(runtime_root)
+    if command == "recover":
+        # Preserve the controlled diagnostic for local-source journals.
+        transaction.official_recovery_receipt(project)
+    recovery_selection = transaction.official_recovery_selection(project) if command == "recover" else None
+    recovery_receipt = recovery_selection[0] if recovery_selection else None
     require_anchored_cache()
     # Use a configured reader: GitHub asset API octet-stream downloads can require authentication.
     if api is None:
         api = GitHub.configured()
     reads = UpdateReadBudget()
     reads.run(lambda: official_repository(api))
-    protected = [project, runtime_root, runtime_root.parent.parent]
-    if any(os.path.lexists(path / ".git") for path in (project, *project.parents)):
-        environment = detect_environment()
-        for option in ("--git-dir", "--git-common-dir"):
-            protected.append(checked_directory(_git_path(project, environment, option)))
-        protected.extend(checked_directory(path) for path in _worktree_roots(project, environment))
     with cache_root(protected=protected) as cache, cache.child("official", create=True) as official, \
             official.child(str(REPO_ID), create=True) as root:
         with root.locked(), root.child("receipts", create=True) as receipts, ExitStack() as staging:
             if command == "recover":
                 receipt_key = transaction.official_recovery_receipt(project)
+                require(receipt_key == recovery_receipt, "Official recovery receipt changed during acquisition")
             else:
                 receipt_key = digest if not preview else None
             receipt = None
             if receipt_key is not None:
                 require(isinstance(receipt_key, str) and DIGEST.fullmatch(receipt_key), "Invalid official selection receipt")
-                receipt = decoded(receipts.read_record(f"{receipt_key}.json", MAX_ARCHIVE // 128))
+                name = f"{receipt_key}.json"
+                if command == "recover" and not receipts.exists(name):
+                    _, recovery_identity, recovery_source, _, _ = recovery_selection
+                    receipt = {"project": str(project), "preview_sha256": receipt_key,
+                               "identity": recovery_identity, "source": recovery_source}
+                else:
+                    receipt = decoded(receipts.read_record(name, MAX_ARCHIVE // 128))
                 require(receipt["project"] == str(project) and receipt["preview_sha256"] == receipt_key,
                         "Official receipt belongs to a different project or preview")
 
@@ -323,7 +344,10 @@ def official_update(target, *, command, preview, repair, digest, offline, runtim
                         "Official selection changed during preview")
             stage = staging.enter_context(_stage(root, project, identity, archive, receipt_key))
             if receipt is not None:
-                require(receipt["source"] == str(stage.source), "Official receipt stage changed")
+                require(receipt["source"] is None or receipt["source"] == str(stage.source), "Official receipt stage changed")
+            if recovery_selection is not None:
+                _, _, _, selection_path, selection_bytes = recovery_selection
+                require(selection_path.read_bytes() == selection_bytes, "Recovery selection changed during acquisition")
             kwargs = {"official_stage": stage}
             if command == "recover":
                 if preview:
@@ -342,4 +366,9 @@ def official_update(target, *, command, preview, repair, digest, offline, runtim
                 return {**result, "excluded_releases": excluded}
             else:
                 operation = transaction.update_project_only
+            if external_checkout:
+                # These observations corroborate, but never establish, the maintenance window.
+                for worktree in worktrees:
+                    if worktree != project:
+                        transaction._require_offline(worktree, offline)
             return operation(project, stage.source, expected_preview_sha256=digest, offline_confirmed=offline, **kwargs)

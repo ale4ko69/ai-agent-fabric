@@ -545,6 +545,9 @@ def claim_socrates_chat(
 def transfer_socrates_chat(
     project_root: Path, session_id: str, old_thread_id: str, new_thread_id: str, new_client: str,
     *, expected: dict[str, Any] | None = None,
+    reviewed_preview_sha256: str | None = None, previewed_at: int | None = None,
+    decision: str | None = None, decision_reference: str | None = None,
+    source_quiescent: bool = False, destination_verified: bool = False,
 ) -> dict[str, Any]:
     """Preview or record an operator-confirmed handoff without advancing the workflow."""
     if not all(_safe_identifier(value) for value in (session_id, old_thread_id, new_thread_id)):
@@ -552,7 +555,19 @@ def transfer_socrates_chat(
     if old_thread_id == new_thread_id or new_client not in {"codex", "copilot"}:
         raise ValueError("Socrates handoff requires a different chat and a supported client")
     _reject_secret_fields({"old_thread_id": old_thread_id, "new_thread_id": new_thread_id})
-    confirmed = expected is not None
+    attested = (any(value is not None for value in (reviewed_preview_sha256, previewed_at, decision, decision_reference))
+                or source_quiescent or destination_verified)
+    if attested:
+        if (expected is not None or decision != "approve" or source_quiescent is not True
+                or destination_verified is not True):
+            raise ValueError("Transfer requires an explicit approval, verified destination and reconciled, quiescent source")
+        if (not isinstance(reviewed_preview_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", reviewed_preview_sha256)
+                or type(previewed_at) is not int or not isinstance(decision_reference, str)
+                or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/#-]{0,255}", decision_reference)):
+            raise ValueError("Transfer requires the exact reviewed preview and a short decision reference")
+        _reject_secret_fields({"decision_reference": decision_reference})
+    confirmed = expected is not None or attested
+    project_root = project_root.resolve()
     connection = connect(project_root, create=False)
     try:
         _require_current_schema_connection(connection)
@@ -572,21 +587,54 @@ def transfer_socrates_chat(
             if connection.execute("SELECT 1 FROM socrates_chats WHERE thread_id=?", (new_thread_id,)).fetchone():
                 raise ValueError("Destination chat already owns a task")
             history = connection.execute(
-                "SELECT evidence_json FROM records WHERE session_id=? AND "
-                "kind IN ('socrates-chat-claimed', 'socrates-chat-transferred')", (session_id,),
-            ).fetchall()
+                "SELECT evidence_json FROM records WHERE kind IN ('socrates-chat-claimed', 'socrates-chat-transferred')",
+            )
             for row in history:
                 evidence = json.loads(row["evidence_json"])
                 if new_thread_id in (evidence.get("thread_id"), evidence.get("old_thread_id")):
                     raise ValueError("Destination chat previously owned this task; open a fresh session")
+                if attested and evidence.get("decision_reference") == decision_reference:
+                    raise ValueError("Transfer decision reference has already been used")
+            if attested and owner["client"] not in {"codex", "copilot"}:
+                raise ValueError("Attested transfer requires a saved Codex or Copilot source client")
+            now = int(datetime.now(timezone.utc).timestamp())
+            issued = (expected.get("previewed_at") if expected is not None else previewed_at) if confirmed else now
+            if type(issued) is not int or not 0 <= now - issued < 15 * 60:
+                raise ValueError("Transfer preview expired or has an invalid time; inspect a fresh preview")
+            work = [
+                [list(row) for row in connection.execute(query, (session_id,))]
+                for query in (
+                    "SELECT MAX(id) FROM records WHERE session_id=?",
+                    "SELECT * FROM task_steps WHERE session_id=? ORDER BY step_id",
+                    "SELECT id, status FROM delegation_requests WHERE session_id=? ORDER BY id",
+                    "SELECT id, status FROM result_outbox WHERE session_id=? ORDER BY id",
+                    "SELECT * FROM delivery_attempts WHERE session_id=? ORDER BY action_key",
+                    "SELECT * FROM delivery_reports WHERE session_id=? ORDER BY sequence",
+                )
+            ]
+            from .task_specs import package_path
+            package = package_path(project_root, session_id)
+            artifact_names = ("task.json", "spec.md", "research.md", "plan.md", "kepler.json", "approval.json")
+            artifacts = {}
+            for name in artifact_names:
+                path = package / name
+                artifacts[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
             handoff = {
+                "project_root": str(project_root), "previewed_at": issued,
+                "artifacts": artifacts,
+                "work_sha256": hashlib.sha256(json.dumps(work, ensure_ascii=False).encode()).hexdigest(),
                 "session_id": session_id, "old_thread_id": old_thread_id, "old_client": owner["client"],
                 "thread_id": new_thread_id, "client": new_client, "next_action": lifecycle["next_action"],
                 "status": lifecycle["status"],
             }
+            handoff["preview_sha256"] = hashlib.sha256(json.dumps(handoff, sort_keys=True).encode()).hexdigest()
             if confirmed:
-                if expected != {**handoff, "transferred": False}:
+                if ((attested and reviewed_preview_sha256 != handoff["preview_sha256"])
+                        or (not attested and expected != {**handoff, "transferred": False})):
                     raise ValueError("Task changed after the handoff preview; inspect a fresh preview")
+                if attested:
+                    handoff.update(decision_reference=decision_reference, approval_method="operator-attested-chat",
+                                   source_quiescent=True, destination_verified=True)
                 connection.execute(
                     "UPDATE socrates_chats SET thread_id=?, client=?, claimed_at=CURRENT_TIMESTAMP WHERE session_id=?",
                     (new_thread_id, new_client, session_id),

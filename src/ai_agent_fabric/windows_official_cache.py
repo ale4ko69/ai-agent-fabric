@@ -108,7 +108,7 @@ def _namespace_acl(handle, expected, *, profile=False):
         user = owner(expected)
         privileged = {"S-1-5-18", "S-1-5-32-544",
                       "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
-        require(owner(actual) in ({user} if profile else {user} | privileged),
+        require(owner(actual) in ({user, "S-1-5-32-544"} if profile else {user} | privileged),
                 "Windows official cache ancestor has an untrusted owner")
         allowed = {user, "S-1-3-4"} | privileged  # OWNER RIGHTS applies only to the verified owner.
         sizes = (wintypes.DWORD * 3)()  # ACL_SIZE_INFORMATION

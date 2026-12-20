@@ -8,27 +8,27 @@ description: Restore one AI Agent Fabric task from durable local state without r
 If the user does not know the task id, first run the picker:
 
 ```bash
-<fabric-launcher> restore <project-root> --json
+<fabric-launcher> restore <project-root> --request-client <actual-client> --json
 ```
 
 It returns every active task with a one-based number, title, id, and work class. Show
 that list and let the user select a number, exact title, or task id. Then run:
 
 ```bash
-<fabric-launcher> restore <project-root> <number|exact-title|task-id> --json
+<fabric-launcher> restore <project-root> <number|exact-title|task-id> --request-client <actual-client> --json
 ```
 
 The command returns task metadata, local artifacts, memory snapshot, Guard failures/outcomes,
 pending delegation requests, pending results, the durable checklist, and a
 `socrates_chat_request`. It never lets Root resume or impersonate Socrates.
 
-Root opens or reopens the named separate Socrates chat. That chat claims its
-thread id with the returned activation command, then inspects the durable state before
-selecting the next bounded action.
-
-When `memory.socrates_chat.thread_id` is present, reopen that exact Codex chat; do not
-create a replacement. When it is absent, create the Socrates chat as described by the
-start skill, then deliver the activation packet.
+Verify the request client from the actual host. Add `--client <bound-client>` only
+for an explicit owner override. The selected client is not derived from the saved
+owner. If there is no owner, use the start skill's separate-chat procedure. If the
+saved owner matches the selected client, reopen that exact chat using a supported
+capability. Otherwise offer explicit operator-attested transfer (pinned `docs/cli.md`)
+or report a capability blocker. Do not create a replacement and try to claim over
+the saved owner. Only the real separate Socrates chat may run the activation.
 
 Root must not implement task work after issuing the chat request. It remains the
 owner's contact, observes all delegated chats and relays actionable decisions. Use

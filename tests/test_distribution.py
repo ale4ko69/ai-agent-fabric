@@ -465,6 +465,12 @@ class DistributionLifecycleTest(unittest.TestCase):
             self.assertIn("Respect client permissions and distinguish a decision from its acknowledged delivery", bootstrap)
             self.assertIn("autonomous delivery", bootstrap)
             self.assertIn("durable `rollout` step", bootstrap)
+            for client in ("codex", "copilot"):
+                root_bootstrap = (release / "adapters" / client / "bootstrap.md").read_text(encoding="utf-8")
+                self.assertIn(f"--request-client {client}", root_bootstrap)
+                self.assertIn("Never select the launch client from the saved task binding", root_bootstrap)
+                self.assertIn("short explicit owner decision", root_bootstrap)
+                self.assertIn("`spec attest-root-approval`", root_bootstrap)
             stable_bootstrap = (home / "adapters" / "codex" / "bootstrap.md").read_text(encoding="utf-8")
             self.assertEqual(stable_bootstrap, bootstrap)
 

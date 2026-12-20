@@ -179,7 +179,7 @@ class CodexProjectTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             codex_project.render_project_agents([], documents)
         skill = (self.release / codex_project.SKILL_DIRECTORY / "SKILL.md").read_text(encoding="utf-8")
-        for text in ("real Desktop thread ID", "stop", "Root does not execute this claim", "unverified"):
+        for text in ("real thread or session ID", "identity surface", "stop", "Root does not execute this claim", "unverified"):
             self.assertIn(text, skill)
 
     def test_design_overlay_and_rendered_contract(self) -> None:
@@ -244,7 +244,7 @@ class CodexProjectTest(unittest.TestCase):
     def test_both_bound_clients_restore_the_same_task_without_taking_ownership(self) -> None:
         task = "shared-restore"
         start_task(self.project, "Shared task", "small-bug", task)
-        claim_socrates_chat(self.project, task, "codex-test-chat")
+        claim_socrates_chat(self.project, task, "codex-test-chat", client="codex")
         binding_file = self.project / ".agent-fabric/fabric-binding.json"
         binding = json.loads(binding_file.read_bytes())
         binding.update(schema_version=2, clients=["codex", "copilot"])
@@ -252,16 +252,35 @@ class CodexProjectTest(unittest.TestCase):
         memory = self.project / ".agent-fabric/memory.db"
         before = memory.read_bytes()
 
-        def restore(client: str) -> subprocess.CompletedProcess:
-            return self.launcher("restore", str(self.project), task, "--client", client, "--json")
+        def restore(client: str, *override: str) -> subprocess.CompletedProcess:
+            return self.launcher("restore", str(self.project), task, "--request-client", client, *override, "--json")
 
         codex, copilot = restore("codex"), restore("copilot")
         self.assertEqual(codex.returncode, 0, codex.stderr)
         self.assertEqual(copilot.returncode, 0, copilot.stderr)
         snapshot = json.loads(copilot.stdout)
-        self.assertEqual(snapshot, json.loads(codex.stdout))
+        self.assertEqual(snapshot["memory"], json.loads(codex.stdout)["memory"])
         self.assertEqual(snapshot["task"]["id"], task)
         self.assertEqual(snapshot["memory"]["socrates_chat"]["thread_id"], "codex-test-chat")
+        for request_client, override, expected_client, action in (
+            ("copilot", (), "copilot", "offer-explicit-transfer"),
+            ("codex", (), "codex", "reopen-exact-socrates-chat"),
+            ("copilot", ("--client", "codex"), "codex", "reopen-exact-socrates-chat"),
+            ("codex", ("--client", "copilot"), "copilot", "offer-explicit-transfer"),
+        ):
+            with self.subTest(request_client=request_client, override=override):
+                result = restore(request_client, *override)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                request = json.loads(result.stdout)["socrates_chat_request"]
+                self.assertEqual(request["request_client"], request_client)
+                self.assertEqual(request["selected_client"], expected_client)
+                self.assertEqual(request["action"], action)
+                self.assertEqual(request["saved_owner"], {"client": "codex", "thread_id": "codex-test-chat"})
+                self.assertNotIn("socrates_activation", request)
+                start = self.launcher("start", str(self.project), "--title", "Fresh task", "--type", "small-bug",
+                                      "--request-client", request_client, *override, "--json")
+                self.assertEqual(start.returncode, 0, start.stderr)
+                self.assertEqual(json.loads(start.stdout)["client_selection"]["selected_client"], expected_client)
         self.assertEqual(memory.read_bytes(), before)
         unknown = restore("claude")
         self.assertNotEqual(unknown.returncode, 0)
@@ -441,7 +460,35 @@ class CodexProjectTest(unittest.TestCase):
         args = (self.project, task, "codex-test-chat", "copilot-test-chat", "copilot")
         with self.assertRaisesRegex(ValueError, "fresh preview"):
             transfer_socrates_chat(*args, expected=changed_action)
-        transfer_socrates_chat(*args, expected=preview)
+        def decision(current, *, reference="copilot:root-chat#transfer-message", action="approve"):
+            return ("--apply", "--decision", action, "--decision-reference", reference,
+                    "--reviewed-preview-sha256", current["preview_sha256"], "--previewed-at", str(current["previewed_at"]))
+
+        prerequisites = ("--source-quiescent", "--destination-verified")
+        spec = self.project / "docs/specs/active" / task / "spec.md"
+        original_spec = spec.read_bytes() if spec.exists() else None
+        spec.write_bytes(b"Changed after transfer preview")
+        stale = self.launcher(*command, *decision(preview), *prerequisites)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("fresh preview", stale.stderr)
+        self.assertEqual(restore_task(self.project, task)["memory"], before)
+        if original_spec is None:
+            spec.unlink()
+        else:
+            spec.write_bytes(original_spec)
+        for flags in (
+            (*decision(preview, action="deny"), *prerequisites),
+            (*decision(preview), "--source-quiescent"),
+            (*decision(preview), "--destination-verified"),
+            (*decision({**preview, "previewed_at": preview["previewed_at"] - 901}), *prerequisites),
+            (*decision({**preview, "preview_sha256": "0" * 64}), *prerequisites),
+        ):
+            rejected = self.launcher(*command, *flags)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(restore_task(self.project, task)["memory"], before)
+
+        accepted = self.launcher(*command, *decision(preview), *prerequisites)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertEqual(exported_adapter(), "copilot")
         after = restore_task(self.project, task)["memory"]
         self.assertEqual(after["lifecycle"], before["lifecycle"])
@@ -449,6 +496,8 @@ class CodexProjectTest(unittest.TestCase):
         self.assertEqual(after["socrates_chat"]["client"], "copilot")
         self.assertEqual(after["records"][-1]["evidence"]["old_thread_id"], "codex-test-chat")
         self.assertEqual(after["records"][-1]["kind"], "socrates-chat-transferred")
+        self.assertEqual(after["records"][-1]["evidence"]["preview_sha256"], preview["preview_sha256"])
+        self.assertEqual(after["records"][-1]["evidence"]["decision_reference"], "copilot:root-chat#transfer-message")
         self.assertEqual(observe_tasks(self.project, [task])["tasks"][0]["client"], "copilot")
         with self.assertRaisesRegex(ValueError, "dedicated claim or transfer"):
             record(self.project, task, "socrates-chat-transferred", "orchestrator", "Forged handoff", {})
@@ -461,6 +510,12 @@ class CodexProjectTest(unittest.TestCase):
 
         reverse_args = (self.project, task, "copilot-test-chat", "fresh-codex-test-chat", "codex")
         reverse_preview = transfer_socrates_chat(*reverse_args)
+        reverse = ("socrates", "transfer", str(self.project), "--session", task,
+                   "--from-thread-id", "copilot-test-chat", "--to-thread-id", "fresh-codex-test-chat",
+                   "--to-client", "codex", "--json")
+        replay = self.launcher(*reverse, *decision(reverse_preview), *prerequisites)
+        self.assertNotEqual(replay.returncode, 0)
+        self.assertIn("decision reference has already been used", replay.stderr)
         transfer_socrates_chat(*reverse_args, expected=reverse_preview)
         reverse_state = restore_task(self.project, task)["memory"]
         self.assertEqual(reverse_state["socrates_chat"]["client"], "codex")

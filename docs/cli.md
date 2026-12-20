@@ -136,10 +136,12 @@ is supplied.
 `client_activation` is `none`. There is no project-only uninstall command.
 
 `project context <target> --client <client>` and `project agent-context <target>
---client <client> --role <role>` select a bound client. `restore <target> <task-id>
---client <client> --json` reads the same durable task snapshot from either client;
-it does not claim or transfer the task. Adapter installation and task transfer
-are separate operations, not effects of `restore`.
+--client <client> --role <role>` select a bound client. For `start` and `restore`,
+Root passes the verified host as `--request-client` and adds `--client` only
+for an explicit owner override to a bound client. `restore` returns the same
+durable task state regardless of this selection; it does not claim or transfer
+the task. Its `socrates_chat_request` distinguishes the selected client from
+the saved owner and indicates exact reopen, new chat, explicit handoff or a blocker.
 
 On a dual binding, initial `socrates claim` requires `--client codex` or
 `--client copilot` and the real ID of that client's visible Socrates session.
@@ -150,12 +152,25 @@ actions, and open a fresh destination session. Preview the exact handoff:
 ai-agent-fabric socrates transfer <target> --session <task-id> --from-thread-id <old-id> --to-client copilot --to-thread-id <new-id> --json
 ```
 
-Repeat with `--apply` in an interactive terminal and type the shown confirmation.
-Fabric records the previous and new sessions without changing the current step or
-its approvals. It rejects a stale preview and does not reuse a former owner's
-chat ID for that task. This is operator-attested: Fabric does not stop a running
-client, authenticate chat IDs against either vendor, or revoke OS-level file access.
-New Product transfer is not supported.
+Keep the source session quiescent through transfer and verify the fresh
+destination ID from the visible destination session. If either prerequisite is
+unavailable, stop. Present one exact preview and obtain an explicit decision
+about that transfer; “Approve this transfer” is sufficient. Repeat the same
+command with:
+
+```text
+--apply --decision approve --decision-reference <actual-chat-and-message-reference> --reviewed-preview-sha256 <preview_sha256> --previewed-at <previewed_at> --source-quiescent --destination-verified
+```
+
+Use a unique short reference to the actual decision, not the transcript. Do not
+apply a denial or infer consent. The decision is bound to this project, task, old
+and new identities and exact preview; it expires with the preview after 15 minutes.
+Fabric rechecks ownership, task state and destination reuse inside the transfer
+transaction. It records the decision without advancing the workflow or replacing
+pending work, and rejects reuse of the decision reference. Alternatively,
+`--apply` alone presents its own preview for an interactive `yes`. This is
+operator-attested: Fabric does not stop a running client, authenticate IDs against
+either vendor, or revoke OS-level file access. New Product transfer is not supported.
 
 ### Launch a client
 
@@ -185,7 +200,8 @@ In JSON mode a resolution failure returns exit code `1` and `error.code`.
 
 ### Project-only update and recovery
 
-Use an up-to-date installed Fabric dispatcher **outside** the target runtime.
+Use an up-to-date installed Fabric dispatcher **outside** the target runtime, or
+the independently reviewed external checkout procedure below.
 With no `--source`, the default is a read-only target preview from the highest
 numeric official stable release with the uploaded ZIP and `fabric-release.json`.
 The preview reports the installed and exact proposed versions, release and asset
@@ -207,11 +223,23 @@ Apply never reselects latest. It uses the exact preview receipt; recovery uses
 the receipt bound to the interrupted journal and a new recovery preview digest.
 Retain the cache receipts through update and recovery. A missing stage may be
 refetched only from the same release and asset IDs with identical verified bytes.
-The target stays offline throughout apply or recovery; the trusted dispatcher
+On Windows, the root of this reproducible cache may be lost after an interruption;
+no power-loss durability is claimed for its creation in the user profile. If a
+preview receipt is missing before apply, run and review a new preview. If a project
+update journal or cleanup marker exists, recovery can refetch the exact recorded
+release and assets, verify their identity and bytes again, and reconstruct the
+original stage; it never selects a newer release as a substitute. The journal and
+installation checks remain authoritative, and conflicts stop recovery.
+Keep a real maintenance window covering the target, affected Git worktrees, chats,
+automation and other consumers throughout apply and any recovery. `--offline-confirmed`
+attests that these consumers are stopped and cannot restart during the operation;
+a process snapshot alone cannot establish this. If coverage is unknown, do not apply.
+The trusted updater
 may still contact the official API. These commands neither execute a downloaded
 runner nor install Fabric globally or activate clients. If an older target
 launcher says to use “trusted source recovery” after an interrupted **official**
-update, use the installed command above without `--source`.
+update, use the installed command above or the external checkout below, without
+`--source`.
 Official update requires an anchored, private cache. Native Windows
 uses the current user's local profile on fixed NTFS, with owner-only cache ACLs
 and handle-relative writes. Effective ACLs that let untrusted principals detach
@@ -220,6 +248,44 @@ unsafe ownership or ACLs, and unconfirmed metadata durability stop the operation
 rather than falling back to pathname writes. This does not change explicit
 trusted-source update support. Direct use of the installed Python dispatcher
 requires `python -I -S -B <fabric-home>/bin/ai-agent-fabric.py`.
+
+#### Official update without a global installation
+
+Obtain the full reviewed updater merge SHA from the official repository
+maintainer's GitHub delivery issue or reviewed PR, independently of the release
+asset. Do not take the pin or runner from the downloaded candidate, a mutable
+branch or tag, or the target installation. Without that independently published
+pin, stop.
+
+In a private location on trusted local storage, separate from the target and its
+worktrees, obtain a fresh checkout of the official repository with
+`core.autocrlf=false` and detach it at that exact SHA. Use trusted Git, Python and
+Bash executables. Before running Python, check that `git rev-parse HEAD` equals
+the full pin, HEAD is detached, and
+`git --no-pager status --porcelain --untracked-files=all --ignored` is empty.
+Compare the raw bytes and file sets of `scripts/run-fabric.py` and `src/` to the
+same paths extracted by `git archive <reviewed-sha> scripts/run-fabric.py src`
+into a separate private scratch directory (for example with `cmp` and
+`diff --no-dereference -r`). Reject links, reparse points, extra files or any
+mismatch. Keep the checkout private and unchanged; the runner repeats the pin and
+file checks before importing checkout code. This is operator-established source
+trust, not self-verification by the runner or the release asset.
+
+From that verified checkout's root, run:
+
+```bash
+python -I -S -B scripts/run-fabric.py --reviewed-updater-sha <reviewed-sha> project update <target> --preview --json
+python -I -S -B scripts/run-fabric.py --reviewed-updater-sha <reviewed-sha> project update <target> --apply --expected-preview-sha256 <preview_sha256> --offline-confirmed --json
+python -I -S -B scripts/run-fabric.py --reviewed-updater-sha <reviewed-sha> project recover <target> --preview --json
+python -I -S -B scripts/run-fabric.py --reviewed-updater-sha <reviewed-sha> project recover <target> --repair --expected-preview-sha256 <recovery_preview_sha256> --offline-confirmed --json
+```
+
+For an approved rollback use `--rollback` in place of `--repair`. The external
+runner uses the same official verification, producer-manifest parity check,
+private cache and exact-receipt transaction as the installed dispatcher. It
+accepts only receipt-backed official journals on this route. A local-source
+journal still requires the original trusted `--source`. Do not start the target
+launcher or resume any consumers during pending recovery.
 
 Explicit local, development and offline-source updates still use the runner
 belonging to the selected trusted target-release checkout:

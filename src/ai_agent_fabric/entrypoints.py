@@ -57,7 +57,8 @@ def start_preview(project_root: Path, title: str, work_class: str, task_id: str 
     return preview
 
 
-def start_task(project_root: Path, title: str, work_class: str, task_id: str | None = None, *, new_product: bool = False) -> dict[str, Any]:
+def start_task(project_root: Path, title: str, work_class: str, task_id: str | None = None, *,
+               new_product: bool = False, client_selection: dict[str, str] | None = None) -> dict[str, Any]:
     """После подтверждения start сохранить opt-in в пакете до передачи отдельному Socrates."""
     start_preview(project_root, title, work_class, task_id, new_product=new_product)
     root = project_root.resolve()
@@ -75,7 +76,8 @@ def start_task(project_root: Path, title: str, work_class: str, task_id: str | N
         shutil.rmtree(package, ignore_errors=True)
         raise
     flush_guard_traces(root)
-    result: dict[str, Any] = {"package": str(package), "task_id": stable_id, "socrates_chat_request": _socrates_chat_request(stable_id, title)}
+    result: dict[str, Any] = {"package": str(package), "task_id": stable_id,
+                              "socrates_chat_request": _socrates_chat_request(stable_id, title, client_selection)}
     if new_product:
         result["mode"] = "new-product"
         result["socrates_chat_request"].update(new_product_context(root, stable_id))
@@ -118,7 +120,7 @@ def recover_unicode_package(project_root: Path, source_name: str, task_id: str |
     return result
 
 
-def restore_task(project_root: Path, task_id: str) -> dict[str, Any]:
+def restore_task(project_root: Path, task_id: str, *, client_selection: dict[str, str] | None = None) -> dict[str, Any]:
     """Return task context without letting Root resume or impersonate Socrates."""
     root = project_root.resolve()
     package = package_path(root, task_id)
@@ -131,11 +133,15 @@ def restore_task(project_root: Path, task_id: str) -> dict[str, Any]:
         raise FileNotFoundError("Task memory is missing; restore requires the original project-local memory.db")
     require_current_schema(root)
     snapshot = resume_snapshot(root, metadata["id"])
-    snapshot["socrates_chat_request"] = _socrates_chat_request(metadata["id"], metadata["title"])
+    saved = (snapshot.get("memory") or {}).get("socrates_chat")
+    request = _socrates_chat_request(metadata["id"], metadata["title"], client_selection, saved)
+    snapshot["socrates_chat_request"] = request
     context = new_product_context(root, metadata["id"])
     if context:
         snapshot["mode"] = context["mode"]
         snapshot["socrates_chat_request"].update(context)
+        if request.get("selected_client", "codex") != "codex":
+            request["action"] = "capability-blocked-new-product-requires-codex"
     return snapshot
 
 
@@ -260,9 +266,24 @@ def archive_completed_task(
     return archive_completed_lifecycle(root, task_id, reason, thread_id=thread_id, move_package=move_package)
 
 
-def _socrates_chat_request(task_id: str, title: str) -> dict[str, str]:
-    """Adapter-facing request to create the task's separate Socrates chat."""
-    return {
+def root_client_selection(clients: list[str], request_client: str | None, override: str | None) -> dict[str, str]:
+    """Check binding membership, not host identity; Root attests the actual request client."""
+    result = {}
+    for client in (request_client, override):
+        if client is not None and client not in clients:
+            raise ValueError(f"Client is not bound to this project: {client}")
+    if request_client is not None:
+        result["request_client"] = request_client
+    selected = override if override is not None else request_client
+    if selected is not None:
+        result["selected_client"] = selected
+    return result
+
+
+def _socrates_chat_request(task_id: str, title: str, selection: dict[str, str] | None = None,
+                           saved: dict | None = None) -> dict[str, Any]:
+    """Describe the client route without claiming that chat capabilities exist."""
+    request = {
         "owner": "root",
         "task_id": task_id,
         "title": title,
@@ -271,6 +292,22 @@ def _socrates_chat_request(task_id: str, title: str) -> dict[str, str]:
         "root_limit": "Root observes the separate Socrates chat and communicates with the owner; it must not claim, plan, delegate to specialists, implement, or mutate this task.",
         "socrates_activation": f"socrates claim <project-root> --session {task_id} --thread-id <created-chat-thread-id> --json",
     }
+    if selection:
+        request.update(selection)
+        request["socrates_activation"] += f" --client {selection['selected_client']}"
+    if saved and saved.get("thread_id"):
+        request.pop("socrates_activation", None)
+        request["saved_owner"] = {"client": saved.get("client"), "thread_id": saved["thread_id"]}
+        selected_client = request.get("selected_client")
+        if selected_client is None:
+            request["action"] = "verify-request-client-before-reopen"
+        elif selected_client == saved.get("client"):
+            request["action"] = "reopen-exact-socrates-chat"
+        else:
+            request["action"] = ("offer-explicit-transfer" if selected_client in {"codex", "copilot"}
+                                 and saved.get("client") in {"codex", "copilot"}
+                                 else "capability-blocked-transfer-unsupported")
+    return request
 
 
 def restore_picker(project_root: Path, selection: str | None = None) -> dict[str, Any]:
