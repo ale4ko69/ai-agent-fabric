@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from .harness import flush_guard_traces, resume_snapshot
-from .memory import activate_task_lifecycle, archive_completed_lifecycle, database_path, initialize, prepare_socrates_chat, record, require_current_schema, restore as restore_memory
+from .memory import (
+    activate_task_lifecycle, archive_completed_lifecycle, database_path, initialize,
+    observe_task_memory, prepare_socrates_chat, record, require_current_schema,
+)
 from .identifiers import require_task_id, slugify
 from .task_specs import archive_task as archive_task_package, archived_package_path, create_task, new_product_context, package_path, task_root, workflow_steps
 
@@ -143,36 +146,46 @@ def observe_tasks(project_root: Path, task_ids: list[str]) -> dict[str, Any]:
             require_task_id(task_id)
             active = package_path(project_root, task_id)
             archived = archived_package_path(project_root, task_id)
-            if active.exists() and archived.exists():
+            is_archived = archived.exists()
+            if active.exists() and is_archived:
                 raise ValueError("Task exists in both active and archived packages")
-            if archived.exists():
-                metadata = json.loads((archived / "task.json").read_text(encoding="utf-8"))
+            metadata_path = (archived if is_archived else active) / "task.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if is_archived:
                 if not isinstance(metadata, dict) or metadata.get("status") != "archived":
                     raise ValueError("Archived task metadata is invalid")
-                if not database_path(project_root).is_file():
-                    raise FileNotFoundError("Task memory is missing")
-                require_current_schema(project_root)
-                snapshot = {"task": metadata, "memory": restore_memory(project_root, task_id)}
-                lifecycle = snapshot["memory"].get("lifecycle") or {}
-                if lifecycle.get("status") != "completed" or lifecycle.get("next_action") != "archived":
-                    raise ValueError("Archived package and task lifecycle disagree")
-            else:
-                snapshot = restore_task(project_root, task_id)
-            if snapshot["task"]["id"] != task_id:
+            elif not isinstance(metadata, dict) or not all(
+                isinstance(metadata.get(field), str) for field in ("id", "title", "status", "work_class")
+            ):
+                raise ValueError(f"Task metadata is invalid: {metadata_path}")
+            if metadata["id"] != task_id:
                 raise ValueError("Task metadata id does not match the requested task")
-            memory = snapshot.get("memory")
-            if not isinstance(memory, dict) or not isinstance(memory.get("lifecycle"), dict):
+            if not database_path(project_root).is_file():
+                if is_archived:
+                    raise FileNotFoundError("Task memory is missing")
+                raise FileNotFoundError("Task memory is missing; restore requires the original project-local memory.db")
+            try:
+                lifecycle, chat, observation = observe_task_memory(project_root, task_id)
+            except KeyError:
+                if is_archived:
+                    raise
+                raise ValueError("Task lifecycle is missing from project memory") from None
+            if is_archived and (
+                lifecycle is None or lifecycle["status"] != "completed" or lifecycle["next_action"] != "archived"
+            ):
+                raise ValueError("Archived package and task lifecycle disagree")
+            if lifecycle is None:
                 raise ValueError("Task lifecycle is missing from project memory")
-            chat = memory.get("socrates_chat") or {}
-            if not isinstance(chat, dict):
-                raise ValueError("Task chat binding is invalid")
+            chat = chat or {}
             thread_id = chat.get("thread_id") if chat.get("status") == "claimed" else None
             if not isinstance(thread_id, str) or not thread_id.strip():
                 thread_id = None
             results.append({"task_id": task_id, "status": "ok", "thread_id": thread_id,
                             "client": chat.get("client") if thread_id else None,
                             "binding_status": "claimed" if thread_id else "unavailable",
-                            "lifecycle": memory["lifecycle"]})
+                            "lifecycle": lifecycle, "continuation_observation": observation})
+        except RecursionError:
+            results.append({"task_id": task_id, "status": "error", "error": "Task JSON nesting is too deep"})
         except (OSError, ValueError, KeyError, sqlite3.Error) as error:
             results.append({"task_id": task_id, "status": "error", "error": str(error)})
     bindings: dict[str, set[str]] = {}
@@ -182,6 +195,9 @@ def observe_tasks(project_root: Path, task_ids: list[str]) -> dict[str, Any]:
     for item in results:
         if item.get("thread_id") and len(bindings[item["thread_id"]]) > 1:
             item["binding_status"] = "conflict"
+            observation = item["continuation_observation"]
+            if observation["comparison_key"] is not None:
+                observation.update(comparison_key=None, status="inconsistent", reason="conflicting-chat-binding")
     return {"observer": "inactive", "client_status": "unknown", "tasks": results}
 
 
