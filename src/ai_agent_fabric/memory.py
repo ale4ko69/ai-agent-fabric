@@ -1122,14 +1122,53 @@ def pending_results(project_root: Path, session_id: str) -> list[dict[str, Any]]
     return [{"idempotency_key": row["idempotency_key"], "agent": row["agent"], "payload": json.loads(row["payload_json"]), "created_at": row["created_at"]} for row in rows]
 
 
-def restore(project_root: Path, session_id: str) -> dict[str, Any]:
-    connection = connect(project_root, create=False)
+@contextmanager
+def _restore_read(project_root: Path, session_id: str) -> Iterator[tuple[sqlite3.Connection, Path, sqlite3.Row]]:
+    path = database_path(project_root)
+    if not path.is_file():
+        raise FileNotFoundError(f"Project memory database does not exist: {path}")
+    # The existence check is only for diagnostics. SQLite must not create a
+    # replacement database if the file disappears before open.
+    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
     try:
-        _require_current_schema_connection(connection)
         connection.execute("BEGIN")
+        _require_current_schema_connection(connection)
         session = connection.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
         if session is None:
             raise KeyError(session_id)
+        yield connection, path, session
+    finally:
+        connection.close()
+
+
+def _restore_lifecycle_rows(
+    connection: sqlite3.Connection, session_id: str,
+) -> tuple[sqlite3.Row | None, sqlite3.Row | None, list[sqlite3.Row]]:
+    lifecycle = connection.execute(
+        "SELECT task_package, next_action, status, started_at, resumed_at FROM task_lifecycles WHERE session_id=?", (session_id,),
+    ).fetchone()
+    chat = connection.execute(
+        "SELECT thread_id, client, status, created_at, claimed_at FROM socrates_chats WHERE session_id=?", (session_id,),
+    ).fetchone()
+    steps = connection.execute(
+        "SELECT step_id, status, closure_artifact, closure_reason FROM task_steps WHERE session_id=? ORDER BY rowid", (session_id,),
+    ).fetchall()
+    return lifecycle, chat, steps
+
+
+def _restore_lifecycle_payload(
+    lifecycle: sqlite3.Row | None, project_root: Path, session_id: str,
+) -> dict[str, Any] | None:
+    if lifecycle is None:
+        return None
+    payload = dict(lifecycle)
+    payload["continuation"] = _continuation_from_lifecycle(payload, project_root, session_id)
+    return payload
+
+
+def restore(project_root: Path, session_id: str) -> dict[str, Any]:
+    with _restore_read(project_root, session_id) as (connection, _, session):
         rows = connection.execute(
             "SELECT kind, actor, summary, evidence_json, created_at FROM records WHERE session_id=? ORDER BY id", (session_id,)
         ).fetchall()
@@ -1145,30 +1184,136 @@ def restore(project_root: Path, session_id: str) -> dict[str, Any]:
             "SELECT failure_key, owner_direction, evidence_artifact, resolved_at FROM guard_resolutions "
             "WHERE session_id=? ORDER BY resolved_at", (session_id,)
         ).fetchall()
-        lifecycle = connection.execute(
-            "SELECT task_package, next_action, status, started_at, resumed_at FROM task_lifecycles WHERE session_id=?", (session_id,)
-        ).fetchone()
-        socrates_chat = connection.execute(
-            "SELECT thread_id, client, status, created_at, claimed_at FROM socrates_chats WHERE session_id=?", (session_id,)
-        ).fetchone()
-        steps = connection.execute(
-            "SELECT step_id, status, closure_artifact, closure_reason FROM task_steps WHERE session_id=? ORDER BY rowid", (session_id,)
-        ).fetchall()
-    finally:
-        connection.close()
-    lifecycle_payload = dict(lifecycle) if lifecycle is not None else None
-    if lifecycle_payload is not None:
-        lifecycle_payload["continuation"] = _continuation_from_lifecycle(lifecycle_payload, project_root, session_id)
+        lifecycle, socrates_chat, steps = _restore_lifecycle_rows(connection, session_id)
     return {
         "session": dict(session),
         "records": [{**dict(row), "evidence": json.loads(row["evidence_json"])} for row in rows],
         "guard_failures": [dict(row) for row in failures],
         "guard_outcomes": [dict(row) for row in outcomes],
         "guard_resolutions": [dict(row) for row in resolutions],
-        "lifecycle": lifecycle_payload,
+        "lifecycle": _restore_lifecycle_payload(lifecycle, project_root, session_id),
         "socrates_chat": dict(socrates_chat) if socrates_chat is not None else None,
         "steps": [dict(row) for row in steps],
     }
+
+
+def observe_task_memory(
+    project_root: Path, session_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
+    """Read the same lifecycle and chat as restore, without loading unrelated history."""
+    with _restore_read(project_root, session_id) as (connection, path, _):
+        lifecycle, chat, steps = _restore_lifecycle_rows(connection, session_id)
+        observation = _observe_continuation(connection, path, session_id, lifecycle, chat, steps)
+    return _restore_lifecycle_payload(lifecycle, project_root, session_id), dict(chat) if chat is not None else None, observation
+
+
+def _observe_continuation(
+    connection: sqlite3.Connection, path: Path, session_id: str, lifecycle: sqlite3.Row | None,
+    chat: sqlite3.Row | None, steps: list[sqlite3.Row],
+) -> dict[str, Any]:
+    def result(status: str, reason: str, key: str | None = None) -> dict[str, Any]:
+        return {"schema_version": 1, "comparison_key": key, "status": status, "reason": reason}
+
+    if lifecycle is None:
+        return result("inconsistent", "missing-lifecycle")
+    status, action = lifecycle["status"], lifecycle["next_action"]
+    # Mirror the escalation-before-block precedence without deriving or advancing state.
+    guard = connection.execute(
+        "SELECT status FROM guard_failures AS failure WHERE session_id=? AND status IN ('blocked', 'escalated') "
+        "AND NOT EXISTS (SELECT 1 FROM guard_resolutions AS resolution WHERE resolution.failure_key=failure.idempotency_key) "
+        "ORDER BY CASE status WHEN 'escalated' THEN 0 ELSE 1 END LIMIT 1", (session_id,),
+    ).fetchone()
+    if guard is not None:
+        guard_status = guard["status"]
+        guard_action = "user-escalation" if guard_status == "escalated" else "guard-blocked"
+        if (status, action) != (guard_status, guard_action):
+            return result("inconsistent", f"guard-{guard_status}-disagrees-with-lifecycle")
+        return result(guard_status, f"guard-{guard_status}")
+    if status in {"blocked", "escalated"}:
+        return result("inconsistent", "missing-unresolved-guard")
+
+    step = next((row for row in steps if row["status"] not in {"done", "skipped"}), None)
+    if status == "completed":
+        if step is not None or action not in {"archive", "archived"}:
+            return result("inconsistent", "terminal-lifecycle-disagrees-with-checklist")
+        return result("terminal", "workflow-archived" if action == "archived" else "workflow-complete")
+    if step is None or not _safe_identifier(step["step_id"]):
+        return result("inconsistent", "missing-or-invalid-open-step")
+    if status == "awaiting-owner-approval":
+        if (action, step["step_id"], step["status"]) != ("owner-approval", "human-approval", "in-progress"):
+            return result("inconsistent", "approval-gate-disagrees-with-checklist")
+        return result("approval-gate", "use spec approve <project> <task-id> --preview")
+
+    if chat is None or chat["status"] == "awaiting-claim":
+        if (status != "active" or action not in {"awaiting-socrates-chat", step["step_id"]}
+                or (chat is not None and (chat["thread_id"] is not None or chat["client"] is not None))):
+            return result("inconsistent", "unclaimed-binding-disagrees-with-lifecycle")
+        return result("unclaimed", "separate-socrates-chat-required")
+    if step["step_id"] == "human-approval":
+        return result("inconsistent", "approval-gate-disagrees-with-lifecycle")
+    if (status, action, step["status"]) != ("active", step["step_id"], "in-progress"):
+        return result("inconsistent", "open-phase-disagrees-with-lifecycle")
+
+    client, thread_id = chat["client"], chat["thread_id"]
+    if chat["status"] != "claimed" or not _safe_identifier(thread_id) or client not in ("codex", "copilot", "claude"):
+        return result("inconsistent", "invalid-or-clientless-claim")
+    if connection.execute(
+        "SELECT 1 FROM socrates_chats WHERE thread_id=? AND session_id<>? LIMIT 1", (thread_id, session_id),
+    ).fetchone() is not None:
+        return result("inconsistent", "conflicting-chat-binding")
+    latest = connection.execute(
+        "SELECT id, kind, actor, summary, evidence_json FROM records WHERE session_id=? "
+        "AND kind IN ('socrates-chat-claimed', 'socrates-chat-transferred') ORDER BY id DESC LIMIT 1", (session_id,),
+    ).fetchone()
+    if latest is None:
+        return result("inconsistent", "missing-claim-generation")
+    if not _claim_record_matches(latest, session_id, client, thread_id):
+        return result("inconsistent", "invalid-or-mismatched-latest-claim-record")
+    # The canonical database path scopes this to its project; it does not
+    # identify a replacement/rollback of the same database or authenticate a client.
+    identity = [path.as_uri(), session_id, client, thread_id, latest["id"], step["step_id"]]
+    key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return result("open-phase", "live-continuation-unavailable", key)
+
+
+def _claim_record_matches(record: sqlite3.Row, session_id: str, client: str, thread_id: str) -> bool:
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate ownership evidence field")
+        return fields
+
+    if type(record["id"]) is not int or record["id"] <= 0 or record["actor"] != "orchestrator" or record["summary"] != record["kind"]:
+        return False
+    try:
+        evidence = json.loads(record["evidence_json"], object_pairs_hook=unique_fields)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    if not isinstance(evidence, dict) or evidence.get("client") != client or evidence.get("thread_id") != thread_id:
+        return False
+    if record["kind"] == "socrates-chat-claimed":
+        return set(evidence) == {"client", "thread_id"}
+    if not (
+        set(evidence) == {"session_id", "old_thread_id", "old_client", "thread_id", "client", "next_action", "status"}
+        and evidence["session_id"] == session_id
+        and client in ("codex", "copilot")
+        and _safe_identifier(evidence["old_thread_id"])
+        and evidence["old_thread_id"] != thread_id
+        and evidence["old_client"] in (None, "codex", "copilot", "claude")
+    ):
+        return False
+    # The transfer captures a historical lifecycle pair, not the current phase.
+    status, action = evidence["status"], evidence["next_action"]
+    if status == "active":
+        return _safe_identifier(action) and action not in {
+            "awaiting-socrates-chat", "human-approval", "owner-approval",
+            "guard-blocked", "user-escalation", "archive", "archived",
+        }
+    return (status, action) in (
+        ("awaiting-owner-approval", "owner-approval"),
+        ("blocked", "guard-blocked"),
+        ("escalated", "user-escalation"),
+    )
 
 
 def _approval_continuation(project_root: Path | None, session_id: str) -> dict[str, str]:
