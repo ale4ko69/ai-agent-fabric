@@ -71,7 +71,7 @@ def collect(connection: sqlite3.Connection, packages: dict[str, str]) -> dict:
         # The first SELECT, not BEGIN, establishes the read snapshot.
         connection.execute('SELECT count(*) FROM sqlite_master').fetchone()
         version = connection.execute('PRAGMA user_version').fetchone()[0]
-        if version not in (14, 15, 16, 17):
+        if version not in (14, 15, 16, 17, 18):
             raise ValueError('unsupported memory version')
         columns = dict(_COLUMNS)
         if version >= 17:

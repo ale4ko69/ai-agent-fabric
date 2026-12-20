@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import codex_project, distribution, project_git, project_install, project_update
+from ai_agent_fabric import codex_project, distribution, memory, project_git, project_install, project_update
 
 SOURCE = Path(__file__).resolve().parents[1]
 
@@ -192,7 +192,10 @@ class UpdatePhaseInterruptionTest(unittest.TestCase):
                                 expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
                             self.assertEqual(result["status"], "repaired")
                     self.assertEqual((project / "owner-data.txt").read_bytes(), b"owner data")
-                    expected_release, expected_schema = (("0.1.31", 13) if mode == "rollback" else (distribution._source_version(SOURCE), 17))
+                    expected_release, expected_schema = (
+                        ("0.1.31", 13) if mode == "rollback"
+                        else (distribution._source_version(SOURCE), memory.MEMORY_SCHEMA_VERSION)
+                    )
                     self.assertEqual(project_install.load_project_installation(project)["fabric_release"], expected_release)
                     with closing(sqlite3.connect(project / ".agent-fabric/memory.db")) as connection:
                         self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], expected_schema)

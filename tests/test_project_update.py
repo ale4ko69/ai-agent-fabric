@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import codex_project, copilot_project, distribution, project_install, project_update
+from ai_agent_fabric import codex_project, copilot_project, distribution, memory, project_install, project_update
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -84,7 +84,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
         self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], distribution._source_version(SOURCE))
         with closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 17)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], memory.MEMORY_SCHEMA_VERSION)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
             self.assertIsNone(connection.execute("SELECT client FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0])
         self.assertFalse((self.project / project_update.UPDATE_JOURNAL).exists())
@@ -313,7 +313,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
         self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], distribution._source_version(SOURCE))
         with closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 17)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], memory.MEMORY_SCHEMA_VERSION)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
 
 

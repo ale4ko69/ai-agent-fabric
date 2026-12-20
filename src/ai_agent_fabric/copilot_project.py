@@ -60,6 +60,26 @@ def render_project_agents(
                 "constraints and expected output in the handoff. Receive and verify the result "
                 "and record it in Fabric memory yourself."
             )
+            instructions.append(
+                "For approved report-driven delivery, stay in this active claimed turn and use "
+                "`socrates phase <project> coordinate --session <task> --client copilot "
+                "--thread-id <actual-id> --data <json> --json`. Start with `{\"action\":\"next\"}` "
+                "and use the phase preflight and finish shapes from the pinned workflow. "
+                "On `invoke-specialist`, invoke the exact returned role/request once via "
+                "the existing synchronous task tool, verify and acknowledge the result, then "
+                "finish and continue in this turn. On `fresh_review`, prepare a new Athena "
+                "request for the full merge-base-to-tip diff using the driver's exact "
+                "`comparison`, even when the patch digest is unchanged. Do not fetch or move "
+                "local main separately. After transfer, use `next` to reverify completed push "
+                "or PR evidence and use the returned `after` cursor without re-reporting, "
+                "reassigning or replaying the completed effect. "
+                "On `invoke-local`, only surface the final "
+                "worker report visibly. The driver owns Git/GitHub effects; never execute "
+                "them separately. `reconcile-only` never authorizes resend. The persisted "
+                "24-call / 120-second driver budget does not reset between turns. Surface "
+                "the recorded stop, reason and next action. No chat wake, polling "
+                "journals, callback bridge or owner relay."
+            )
         else:
             instructions.append(
                 "Only accept Fabric task work from its claimed Socrates session. Use the project "

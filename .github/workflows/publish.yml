@@ -1,0 +1,50 @@
+name: Publish
+run-name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      invocation:
+        description: Canonical UUIDv4 issued by the installed Publish command
+        required: true
+        type: string
+      expected_main_sha:
+        description: Exact official main commit selected before dispatch
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: fabric-official-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'ale4ko69/ai-agent-fabric' && github.repository_id == '1413581217' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.sha == inputs.expected_main_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Validate dispatch inputs
+        shell: bash
+        env:
+          INVOCATION: ${{ inputs.invocation }}
+          EXPECTED_SHA: ${{ inputs.expected_main_sha }}
+        run: |
+          [[ "$INVOCATION" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - name: Check out the selected main commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build, verify and publish the exact release
+        shell: bash
+        env:
+          PUBLISH_TOKEN: ${{ github.token }}
+          PUBLISH_INVOCATION: ${{ inputs.invocation }}
+          PUBLISH_EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: python3 -B -m ai_agent_fabric.publish_workflow

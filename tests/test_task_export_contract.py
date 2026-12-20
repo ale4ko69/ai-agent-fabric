@@ -5,7 +5,7 @@ from pathlib import Path
 from threading import Thread
 import types
 
-from ai_agent_fabric.memory import SCHEMA, migrate_connection
+from ai_agent_fabric.memory import MEMORY_SCHEMA_VERSION, SCHEMA, migrate_connection
 from ai_agent_fabric.task_export_contract import collect
 
 
@@ -26,7 +26,7 @@ class TaskExportContractTests(unittest.TestCase):
             migrate_connection(db)
             db.commit()
             db.row_factory = None
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 17)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], MEMORY_SCHEMA_VERSION)
             self.assertEqual(collect(db, {'one':'specs/active/one'})['lifecycle'][0]['next_action'], 'review')
         finally:
             db.close()

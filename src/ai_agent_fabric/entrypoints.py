@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import stat
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -183,7 +186,8 @@ def observe_tasks(project_root: Path, task_ids: list[str]) -> dict[str, Any]:
             results.append({"task_id": task_id, "status": "ok", "thread_id": thread_id,
                             "client": chat.get("client") if thread_id else None,
                             "binding_status": "claimed" if thread_id else "unavailable",
-                            "lifecycle": lifecycle, "continuation_observation": observation})
+                            "lifecycle": lifecycle, "delivery_observation": observation.pop("delivery"),
+                            "continuation_observation": observation})
         except RecursionError:
             results.append({"task_id": task_id, "status": "error", "error": "Task JSON nesting is too deep"})
         except (OSError, ValueError, KeyError, sqlite3.Error) as error:
@@ -195,10 +199,47 @@ def observe_tasks(project_root: Path, task_ids: list[str]) -> dict[str, Any]:
     for item in results:
         if item.get("thread_id") and len(bindings[item["thread_id"]]) > 1:
             item["binding_status"] = "conflict"
+            item["delivery_observation"].update(
+                status="stale", reason="conflicting-chat-binding", next_action="verify-current-claim",
+            )
             observation = item["continuation_observation"]
             if observation["comparison_key"] is not None:
                 observation.update(comparison_key=None, status="inconsistent", reason="conflicting-chat-binding")
     return {"observer": "inactive", "client_status": "unknown", "tasks": results}
+
+
+def follow_observations(project_root: Path, task_ids: list[str], *, polls: int = 12,
+                        interval: float = 0.5, seconds: float = 30) -> Iterator[dict]:
+    """Bounded Root-side snapshots, never a chat observer, sender or receipt."""
+    if type(polls) is not int or not 1 <= polls <= 60 or not 0 <= interval <= 5 or not 0 < seconds <= 120:
+        raise ValueError("Invalid Root observation budget")
+    deadline = time.monotonic() + seconds
+    seen: dict[str, tuple] = {}
+    for index in range(polls):
+        if time.monotonic() >= deadline:
+            break
+        snapshot = observe_tasks(project_root, task_ids)
+        changed = []
+        for item in snapshot["tasks"]:
+            delivery = item.get("delivery_observation", {})
+            report = delivery.get("report") or {}
+            key = (report.get("report_id"), delivery.get("status"), delivery.get("reason"),
+                   delivery.get("next_action"), item.get("error"), delivery.get("driver", {}).get("stop"))
+            if seen.get(item["task_id"]) != key:
+                changed.append(item)
+                seen[item["task_id"]] = key
+        if changed:
+            yield {**snapshot, "tasks": changed, "event": "snapshot"}
+        if all(item["status"] == "error" for item in snapshot["tasks"]):
+            yield {"event": "observation-unavailable", "root_receipt": "unconfirmed"}
+            return
+        if all(item.get("delivery_observation", {}).get("next_action") == "root-read-and-report"
+               for item in snapshot["tasks"]):
+            yield {"event": "final-worker-report-observed", "root_receipt": "unconfirmed"}
+            return
+        if index + 1 < polls:
+            time.sleep(min(interval * 2 ** min(index, 4), 5, max(0, deadline - time.monotonic())))
+    yield {"event": "observation-budget-exhausted", "root_receipt": "unconfirmed"}
 
 
 def archive_completed_task(
@@ -265,26 +306,25 @@ def _ensure_memory(project_root: Path) -> None:
 def _active_tasks(project_root: Path) -> list[dict[str, str]]:
     root = task_root(project_root)
     active_root = root / "active"
-    if not active_root.is_dir():
+    try:
+        active_root.lstat()
+    except FileNotFoundError:
         return []
     tasks: list[dict[str, str]] = []
-    for metadata_path in sorted(active_root.glob("*/task.json")):
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+    for package in sorted(active_root.iterdir()):
+        if not stat.S_ISDIR(package.stat().st_mode):
             continue
-        if (
-            isinstance(metadata, dict)
-            and metadata.get("status") == "active"
-            and isinstance(metadata.get("id"), str)
-            and isinstance(metadata.get("title"), str)
-            and isinstance(metadata.get("work_class"), str)
-        ):
-            tasks.append(
-                {
-                    "id": metadata["id"],
-                    "title": metadata["title"],
-                    "work_class": metadata["work_class"],
-                }
-            )
+        metadata_path = package / "task.json"
+        try:
+            if not stat.S_ISREG(metadata_path.stat().st_mode):
+                raise ValueError("Expected regular task metadata")
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if not (isinstance(metadata, dict) and metadata.get("status") == "active"
+                    and metadata.get("id") == package.name
+                    and all(isinstance(metadata.get(key), str) and metadata[key].strip()
+                            for key in ("id", "title", "work_class"))):
+                raise ValueError("Invalid active task metadata")
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Active task discovery unavailable: {metadata_path}") from error
+        tasks.append({key: metadata[key] for key in ("id", "title", "work_class")})
     return tasks

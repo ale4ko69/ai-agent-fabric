@@ -1906,28 +1906,8 @@ def _write_release_launcher(release: Path) -> None:
     """Write the portable Bash launcher used by a release bootstrap."""
     launcher = release / "bin" / "ai-agent-fabric"
     launcher.parent.mkdir(parents=True, exist_ok=True)
-    launcher.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "fabric_release_dir=\"$(cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")/..\" && pwd)\"\n"
-        "fabric_home_dir=\"$(cd -- \"${fabric_release_dir}/../..\" && pwd)\"\n"
-        "export AI_AGENT_FABRIC_HOME=\"${fabric_home_dir}\"\n"
-        "export PYTHONPATH=\"${fabric_release_dir}/src${PYTHONPATH:+:${PYTHONPATH}}\"\n"
-        "export PYTHONDONTWRITEBYTECODE=1\n"
-        "fabric_python=\"\"\n"
-        "for candidate_python in python3 python; do\n"
-        "  if command -v \"${candidate_python}\" >/dev/null 2>&1 && \"${candidate_python}\" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then\n"
-        "    fabric_python=\"${candidate_python}\"\n"
-        "    break\n"
-        "  fi\n"
-        "done\n"
-        "if [[ -z \"${fabric_python}\" ]]; then\n"
-        "  printf '%s\\n' 'AI Agent Fabric requires Python 3.10 or newer. Install it, then retry.' >&2\n"
-        "  exit 127\n"
-        "fi\n"
-        "exec \"${fabric_python}\" -m ai_agent_fabric \"$@\"\n",
-        encoding="utf-8",
-    )
+    launcher.write_text(_installed_shell("../../..", '"--_fabric-release" "$(basename -- "$release_dir")" '),
+                        encoding="utf-8")
     launcher.chmod(0o755)
 
 
@@ -1935,57 +1915,162 @@ def _write_global_launcher(fabric_home: Path) -> None:
     """Write the one user-level launcher that routes to the active release."""
     launcher = fabric_home / "bin" / "ai-agent-fabric"
     launcher.parent.mkdir(parents=True, exist_ok=True)
-    launcher.write_text(
+    launcher.write_text(_installed_shell(".."), encoding="utf-8")
+    launcher.chmod(0o755)
+    (fabric_home / "bin" / "ai-agent-fabric.py").write_text(_INSTALLED_PYTHON, encoding="utf-8")
+
+
+def _installed_shell(relative_home: str, release_args: str = "") -> str:
+    return (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        "fabric_home_dir=\"$(cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")/..\" && pwd)\"\n"
-        "fabric_python=\"\"\n"
+        'launcher_dir="$(dirname -- "${BASH_SOURCE[0]}")"\n'
+        'release_dir="$(cd -- "$launcher_dir/.." && pwd)"\n'
+        f'fabric_home_dir="$(cd -- "$launcher_dir/{relative_home}" && pwd)"\n'
         "for candidate_python in python3 python; do\n"
-        "  if command -v \"${candidate_python}\" >/dev/null 2>&1; then\n"
-        "    fabric_python=\"${candidate_python}\"\n"
-        "    break\n"
+        "  if command -v \"${candidate_python}\" >/dev/null 2>&1 && "
+        "\"${candidate_python}\" -I -S -B -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then\n"
+        f'    exec "$candidate_python" -I -S -B "$fabric_home_dir/bin/ai-agent-fabric.py" {release_args}"$@"\n'
         "  fi\n"
         "done\n"
-        "if [[ -z \"${fabric_python}\" ]]; then\n"
-        "  printf '%s\\n' 'AI Agent Fabric requires Python to select its active release.' >&2\n"
-        "  exit 127\n"
-        "fi\n"
-        "current_release=\"$(\"${fabric_python}\" - \"${fabric_home_dir}/installation.json\" <<'PY'\n"
-        "import json\n"
-        "import pathlib\n"
-        "import sys\n"
-        "with pathlib.Path(sys.argv[1]).open(encoding='utf-8') as file:\n"
-        "    print(json.load(file)['current_release'])\n"
-        "PY\n"
-        ")\"\n"
-        "exec bash \"${fabric_home_dir}/releases/${current_release}/bin/ai-agent-fabric\" \"$@\"\n",
-        encoding="utf-8",
+        "printf '%s\\n' 'AI Agent Fabric requires Python 3.10 or newer.' >&2\n"
+        "exit 127\n"
     )
-    launcher.chmod(0o755)
-    python_launcher = fabric_home / "bin" / "ai-agent-fabric.py"
-    python_launcher.write_text(
-        "from __future__ import annotations\n\n"
-        "import json\n"
-        "from pathlib import Path\n"
-        "import sys\n\n"
-        "sys.dont_write_bytecode = True\n"
-        "for stream in (sys.stdout, sys.stderr):\n"
-        "    if hasattr(stream, 'reconfigure'):\n"
-        "        stream.reconfigure(encoding='utf-8', errors='strict')\n"
-        "home = Path(__file__).resolve().parent.parent\n"
-        "with (home / 'installation.json').open(encoding='utf-8') as file:\n"
-        "    release = json.load(file)['current_release']\n"
-        "sys.path.insert(0, str(home / 'releases' / release / 'src'))\n"
-        "from ai_agent_fabric.__main__ import main\n\n"
-        "main()\n",
-        encoding="utf-8",
-    )
+
+
+_INSTALLED_PYTHON = r'''import sys
+
+if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+    raise SystemExit("Installed Fabric requires python -I -S -B")
+
+import hashlib
+import importlib.abc
+import importlib.util
+import inspect
+import json
+import os
+from pathlib import Path
+import re
+import stat
+
+
+if os.name == "nt":
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty():
+            stream.reconfigure(encoding="utf-8")
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("Installed Fabric integrity verification failed")
+
+
+def ordinary(path):
+    info = path.lstat()
+    require(not getattr(info, "st_file_attributes", 0) & 0x400)
+    require(stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+    return info
+
+
+def checked_bytes(path):
+    expected = ordinary(path)
+    require(stat.S_ISREG(expected.st_mode))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        require(os.path.samestat(expected, os.fstat(stream.fileno())))
+        result = stream.read()
+    return result
+
+
+def select():
+    launcher = Path(os.path.abspath(__file__))
+    for directory in reversed(launcher.parents):
+        require(stat.S_ISDIR(ordinary(directory).st_mode))
+    ordinary(launcher)
+    home = launcher.parent.parent
+    index = json.loads(checked_bytes(home / "installation.json"))
+    require(index["schema_version"] == 1 and Path(index["fabric_home"]) == home)
+    selected = index["current_release"]
+    if sys.argv[1:2] == ["--_fabric-release"]:
+        require(len(sys.argv) >= 3)
+        selected = sys.argv[2]
+        del sys.argv[1:3]
+    require(isinstance(selected, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", selected)
+            and not selected.endswith("."))
+    records = [row for row in index["releases"] if row["version"] == selected]
+    require(len(records) == 1 and records[0]["path"] == f"releases/{selected}")
+    releases = home / "releases"
+    release = releases / selected
+    for directory in (releases, release):
+        require(stat.S_ISDIR(ordinary(directory).st_mode))
+    raw = checked_bytes(release / "release-manifest.json")
+    require(hashlib.sha256(raw).hexdigest() == records[0]["manifest_sha256"])
+    manifest = json.loads(raw)
+    require(manifest["version"] == selected and manifest["schema_version"] in (1, 2))
+    expected = manifest["files"]
+    actual, modules = set(), {}
+    pending = [release]
+    while pending:
+        for path in pending.pop().iterdir():
+            if stat.S_ISDIR(ordinary(path).st_mode):
+                pending.append(path)
+                continue
+            name = path.relative_to(release).as_posix()
+            if name == "release-manifest.json":
+                continue
+            data = checked_bytes(path)
+            require(hashlib.sha256(data).hexdigest() == expected.get(name))
+            actual.add(name)
+            if name.startswith("src/ai_agent_fabric/") and name.endswith(".py"):
+                parts = list(path.relative_to(release / "src").with_suffix("").parts)
+                package = parts[-1] == "__init__"
+                if package:
+                    parts.pop()
+                module = ".".join(parts)
+                require(module not in modules)
+                modules[module] = (path, data, package)
+    require(actual == set(expected) and {"ai_agent_fabric", "ai_agent_fabric.__main__"} <= modules.keys())
+    return home, modules
+
+
+class CheckedSource(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "ai_agent_fabric" or fullname.startswith("ai_agent_fabric."):
+            if fullname not in modules:
+                raise ModuleNotFoundError(fullname)
+            origin, _, package = modules[fullname]
+            spec = importlib.util.spec_from_file_location(
+                fullname, origin, loader=self, submodule_search_locations=[] if package else None)
+            return spec
+        return None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        path, data, _ = modules[module.__name__]
+        exec(compile(data, str(path), "exec", dont_inherit=True), module.__dict__)
+
+
+try:
+    home, modules = select()
+except (OSError, ValueError, KeyError, TypeError) as error:
+    raise SystemExit(f"Installed Fabric refused to import runtime: {error}") from None
+os.environ["AI_AGENT_FABRIC_HOME"] = str(home)
+sys.meta_path.insert(0, CheckedSource())
+from ai_agent_fabric.__main__ import main
+
+if "installed_dispatch" in inspect.signature(main).parameters:
+    main(installed_dispatch=True)
+else:
+    main()
+'''
 
 
 def _global_launcher_command(fabric_home: Path) -> str:
     """Return a runtime-safe global CLI command for generated client bootstraps."""
     if os.name == "nt":
-        return f'"{sys.executable}" "{fabric_home / "bin" / "ai-agent-fabric.py"}"'
+        return f'"{sys.executable}" -I -S -B "{fabric_home / "bin" / "ai-agent-fabric.py"}"'
     return _bash_launcher_command(fabric_home / "bin" / "ai-agent-fabric")
 
 

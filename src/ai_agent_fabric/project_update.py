@@ -327,12 +327,22 @@ def _release_snapshot(project: Path, source: Path, version: str) -> tuple[dict[s
     return files, dirs, _sha(data)
 
 
-def project_update_preview(target: str | Path, source_root: str | Path) -> dict[str, Any]:
+def _source_authority(project, source, official_stage):
+    if official_stage is not None:
+        from .official_stage import OfficialStage
+        if type(official_stage) is not OfficialStage:
+            raise ValueError("Expected an installed official acquisition descriptor")
+        return official_stage.verify(project, source)
+    if not distribution._source_owns_installer(source):
+        raise ValueError("Use the source runner belonging to the selected trusted checkout")
+    return None
+
+
+def project_update_preview(target: str | Path, source_root: str | Path, *, official_stage=None) -> dict[str, Any]:
     """Read-only preview of the complete target ownership and target release."""
     project = checked_directory(target, owned=True)
     source = checked_directory(source_root)
-    if not distribution._source_owns_installer(source):
-        raise ValueError("Use the source runner belonging to the selected trusted checkout")
+    official = _source_authority(project, source, official_stage)
     reserved = (UPDATE_JOURNAL, UPDATE_DIRECTORY, UPDATE_COMMITTED, UPDATE_CLEAN, PENDING, CODEX_EVENTS, CODEX_MIGRATION)
     for name in reserved:
         _check_case_alias(project / name)
@@ -379,6 +389,10 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
         raise ValueError("Target release path already exists")
     source_digest = distribution.release_source_digest(source)
     files, directories, manifest_hash = _release_snapshot(project, source, version)
+    if official is not None and (version != official["version"] or
+            source_digest != official["source_sha256"] or
+            manifest_hash != official["runtime_manifest_sha256"]):
+        raise ValueError("Actual transaction snapshot differs from the verified official source or runtime manifest")
     old_binding = project / ".agent-fabric/fabric-binding.json"
     _check_path(old_binding, owned=True)
     binding = json.loads(old_binding.read_text(encoding="utf-8"))
@@ -430,6 +444,7 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
         "target_identity": {"device": stat.st_dev, "inode": stat.st_ino, "mode": stat.st_mode,
                             "owner": getattr(stat, "st_uid", 0)},
         "from_release": receipt["fabric_release"], "to_release": version,
+        **({"official_release": official} if official is not None else {}),
         "source_sha256": source_digest, "manifest_sha256": manifest_hash,
         "old_hashes": old_hashes, "binding_sha256": _sha(old_binding.read_bytes()),
         "adapter": {"state": adapter["file_installation"], "receipt_sha256": adapter_digest,
@@ -606,7 +621,7 @@ def _prepare_journal(project: Path, source: Path, plan: dict[str, Any],
     return payload, files
 
 
-def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
+def _validate_journal(project: Path, source: Path, payload: dict[str, Any], *, official_stage=None) -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
     """Validate a journal without trusting its paths or replacement contents."""
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "mode", "plan", "memory", "old_manifest", "records", "git"}:
         raise ValueError("Unexpected project update journal shape")
@@ -624,7 +639,9 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
         "owner": getattr(identity, "st_uid", 0),
     }:
         raise ValueError("Journal project or source identity mismatch")
-    if not distribution._source_owns_installer(source) or distribution.release_source_digest(source) != plan.get("source_sha256"):
+    if (_source_authority(project, source, official_stage) != plan.get("official_release")
+            or (official_stage is not None and official_stage.receipt != digest)
+            or distribution.release_source_digest(source) != plan.get("source_sha256")):
         raise ValueError("Journal requires its original trusted source snapshot")
     old_version, new_version = plan["from_release"], plan["to_release"]
     for version in (old_version, new_version):
@@ -634,6 +651,11 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
     if old_version == new_version or distribution._source_version(source) != new_version:
         raise ValueError("Journal release identity mismatch")
     files, directories, manifest_hash = _release_snapshot(project, source, new_version)
+    if official_stage is not None:
+        official = plan["official_release"]
+        if (new_version != official["version"] or plan["source_sha256"] != official["source_sha256"]
+                or manifest_hash != official["runtime_manifest_sha256"]):
+            raise ValueError("Journal snapshot differs from the verified official source or runtime manifest")
     if plan.get("files") != {name: _sha(data) for name, data in sorted(files.items())} or plan.get("directories") != sorted(directories) or plan.get("manifest_sha256") != manifest_hash:
         raise ValueError("Journal target release differs from trusted source")
     memory = payload["memory"]
@@ -857,16 +879,31 @@ def _capture_path(path: Path, *, journaled_pair: Path | None = None) -> dict[str
     return result
 
 
-def project_recovery_preview(target: str | Path, source_root: str | Path) -> dict[str, Any]:
+def official_recovery_receipt(project: Path) -> str:
+    """Identify the original selection; this is not yet proof of journal authority."""
+    if os.path.lexists(project / UPDATE_JOURNAL):
+        record = _load_journal(project)["plan"]
+        if record.get("official_release") is not None:
+            return record["preview_sha256"]
+    elif os.path.lexists(project / UPDATE_CLEAN):
+        clean = project / UPDATE_CLEAN
+        if stat.S_ISREG(_check_path(clean, owned=True).st_mode):
+            record = json.loads(clean.read_bytes())
+            if "official_receipt" in record:
+                return record["official_receipt"]
+    raise ValueError("No official recovery receipt found; use the original trusted --source for a local update")
+
+
+def project_recovery_preview(target: str | Path, source_root: str | Path, *, official_stage=None) -> dict[str, Any]:
     """Read-only recovery snapshot; does not open or repair SQLite."""
     project = checked_directory(target, owned=True)
     source = checked_directory(source_root)
     _observe_lock(project)
     journal_path = project / UPDATE_JOURNAL
     if not os.path.lexists(journal_path):
-        return _orphan_cleanup_preview(project, source)
+        return _orphan_cleanup_preview(project, source, official_stage=official_stage)
     payload = _load_journal(project)
-    old_records, new_records, files = _validate_journal(project, source, payload)
+    old_records, new_records, files = _validate_journal(project, source, payload, official_stage=official_stage)
     journal_bytes = journal_path.read_bytes()
     plan = payload["plan"]
     paths = set(old_records) | set(plan["temporary_paths"]) | {UPDATE_DIRECTORY, UPDATE_COMMITTED, UPDATE_CLEAN}
@@ -893,8 +930,8 @@ def project_recovery_preview(target: str | Path, source_root: str | Path) -> dic
     for name, status in ((UPDATE_COMMITTED, "committed"), (UPDATE_CLEAN, "clean")):
         path = project / name
         if os.path.lexists(path):
-            expected = _json_bytes({"schema_version": 1, "journal_sha256": _sha(journal_bytes), "status": status})
-            alternate = _json_bytes({"schema_version": 1, "journal_sha256": _sha(journal_bytes), "status": "rollback-clean"})
+            expected = _marker_bytes(journal_bytes, status)
+            alternate = _marker_bytes(journal_bytes, "rollback-clean")
             if not stat.S_ISREG(_check_path(path, owned=True).st_mode) or (path.read_bytes() != expected and not (name == UPDATE_CLEAN and path.read_bytes() == alternate)):
                 raise ValueError(f"Recovery marker conflict: {name}")
     git = plan["git"]
@@ -914,6 +951,7 @@ def project_recovery_preview(target: str | Path, source_root: str | Path) -> dic
         "schema_version": 1, "mode": "project-runtime-recovery", "project_root": str(project),
         "source_root": str(source), "journal_sha256": _sha(journal_bytes),
         "source_sha256": plan["source_sha256"], "observed": observed, "git_sha256": git_state,
+        **({"official_release": plan["official_release"]} if official_stage is not None else {}),
         "memory": _recovery_memory_snapshot(project), "offline_required": True,
         "offline_notice": plan["offline_notice"],
         "recovery_limit": "Conflicts or incomplete ownership evidence require manual inspection; no old database is restored.",
@@ -922,10 +960,9 @@ def project_recovery_preview(target: str | Path, source_root: str | Path) -> dic
     return result
 
 
-def _orphan_cleanup_preview(project: Path, source: Path) -> dict[str, Any]:
+def _orphan_cleanup_preview(project: Path, source: Path, *, official_stage=None) -> dict[str, Any]:
     """Inspect markers left after a durable clean state and journal removal."""
-    if not distribution._source_owns_installer(source):
-        raise ValueError("Use a trusted source runner for marker cleanup")
+    official = _source_authority(project, source, official_stage)
     clean = project / UPDATE_CLEAN
     if not os.path.lexists(clean) or os.path.lexists(project / UPDATE_DIRECTORY):
         raise ValueError("No complete cleanup marker; manual inspection is required")
@@ -937,8 +974,11 @@ def _orphan_cleanup_preview(project: Path, source: Path) -> dict[str, Any]:
     except (UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Incomplete cleanup marker") from error
     from .project_install import DIGEST_PATTERN
-    if (not isinstance(record, dict) or set(record) != {"schema_version", "journal_sha256", "status"} or
+    extra = {"official_receipt", "official_release"} if official is not None else set()
+    if (not isinstance(record, dict) or set(record) != {"schema_version", "journal_sha256", "status"} | extra or
             record["schema_version"] != 1 or record["status"] not in {"clean", "rollback-clean"} or
+            (official is not None and (record["official_release"] != official or
+                                       record["official_receipt"] != official_stage.receipt)) or
             not isinstance(record["journal_sha256"], str) or not DIGEST_PATTERN.fullmatch(record["journal_sha256"]) or
             clean_bytes != _json_bytes(record)):
         raise ValueError("Invalid cleanup marker")
@@ -948,7 +988,7 @@ def _orphan_cleanup_preview(project: Path, source: Path) -> dict[str, Any]:
         if record["status"] != "clean" or not stat.S_ISREG(_check_path(committed, owned=True).st_mode):
             raise ValueError("Unexpected committed marker")
         committed_bytes = committed.read_bytes()
-        if committed_bytes != _json_bytes({"schema_version": 1, "journal_sha256": record["journal_sha256"], "status": "committed"}):
+        if committed_bytes != _json_bytes({**record, "status": "committed"}):
             raise ValueError("Committed marker does not match cleanup marker")
     observe_runtime_git_ownership(project)
     adapter = codex_project_status(project)
@@ -956,6 +996,7 @@ def _orphan_cleanup_preview(project: Path, source: Path) -> dict[str, Any]:
         raise ValueError("Project adapter requires inspection before cleanup")
     result = {"schema_version": 1, "mode": "project-runtime-cleanup", "project_root": str(project),
               "source_root": str(source), "source_sha256": distribution.release_source_digest(source),
+              **({key: record[key] for key in extra}),
               "clean_sha256": _sha(clean_bytes), "committed_sha256": _sha(committed_bytes) if committed_bytes else None,
               "outcome": record["status"], "offline_required": True}
     result["preview_sha256"] = _digest(result)
@@ -1302,9 +1343,16 @@ def _switch_git_exclusions(project: Path, payload: dict[str, Any], expected_jour
     verify_worktrees("post")
 
 
+def _marker_bytes(journal: bytes, status: str) -> bytes:
+    plan = json.loads(journal)["plan"]
+    official = ({"official_receipt": plan["preview_sha256"], "official_release": plan["official_release"]}
+                if "official_release" in plan else {})
+    return _json_bytes({"schema_version": 1, "journal_sha256": _sha(journal), "status": status, **official})
+
+
 def _write_marker(project: Path, name: str, journal: bytes, status: str) -> None:
     path = project / name
-    content = _json_bytes({"schema_version": 1, "journal_sha256": _sha(journal), "status": status})
+    content = _marker_bytes(journal, status)
     if os.path.lexists(path):
         if not stat.S_ISREG(_check_path(path, owned=True).st_mode) or path.read_bytes() != content:
             raise ValueError(f"Update marker changed or is incomplete: {name}")
@@ -1449,7 +1497,7 @@ def _cleanup_committed(project: Path, payload: dict[str, Any], files: dict[str, 
     for name, status in ((UPDATE_COMMITTED, "committed"), (UPDATE_CLEAN, "clean")):
         path = project / name
         if os.path.lexists(path):
-            expected = _json_bytes({"schema_version": 1, "journal_sha256": _sha(journal), "status": status})
+            expected = _marker_bytes(journal, status)
             if not stat.S_ISREG(_check_path(path, owned=True).st_mode) or path.read_bytes() != expected:
                 raise ValueError(f"Update marker changed before cleanup: {name}")
             path.unlink()
@@ -1466,19 +1514,17 @@ def _require_offline(project: Path, confirmed: bool) -> None:
 
 
 def _run_forward(project: Path, source: Path, payload: dict[str, Any], journal: bytes,
-                 connection: sqlite3.Connection, *, freshly_prepared: bool = False) -> None:
+                 connection: sqlite3.Connection, *, freshly_prepared: bool = False, official_stage=None) -> None:
     """Resume forward from journaled pre/post database and owned file states."""
     from .memory import migrate_connection
-    old_records, new_records, files = _validate_journal(project, source, payload)
+    old_records, new_records, files = _validate_journal(project, source, payload, official_stage=official_stage)
     if (project / UPDATE_JOURNAL).read_bytes() != journal:
         raise ValueError("Update journal changed during recovery")
     _check_memory_integrity(connection)
     logical = _memory_logical_digest(connection)
     pre, post = payload["memory"]["pre_sha256"], payload["memory"]["post_sha256"]
     marker_present = os.path.lexists(project / UPDATE_COMMITTED) or os.path.lexists(project / UPDATE_CLEAN)
-    if os.path.lexists(project / UPDATE_CLEAN) and (project / UPDATE_CLEAN).read_bytes() == _json_bytes({
-        "schema_version": 1, "journal_sha256": _sha(journal), "status": "rollback-clean"
-    }):
+    if os.path.lexists(project / UPDATE_CLEAN) and (project / UPDATE_CLEAN).read_bytes() == _marker_bytes(journal, "rollback-clean"):
         raise ValueError("Rollback cleanup is pending; resume rollback instead of forward repair")
     already_committed = marker_present or (not freshly_prepared and pre != post and logical == post)
     if not freshly_prepared and pre == post and logical == post and not already_committed:
@@ -1551,16 +1597,16 @@ def _run_forward(project: Path, source: Path, payload: dict[str, Any], journal: 
 
 
 def update_project_only(target: str | Path, source_root: str | Path, *, expected_preview_sha256: str,
-                        offline_confirmed: bool) -> dict[str, Any]:
+                        offline_confirmed: bool, official_stage=None) -> dict[str, Any]:
     project = checked_directory(target, owned=True)
     source = checked_directory(source_root)
-    preliminary = project_update_preview(project, source)
+    preliminary = project_update_preview(project, source, official_stage=official_stage)
     if preliminary["preview_sha256"] != expected_preview_sha256:
         raise ValueError("Update preview changed; review a fresh preview")
     if not offline_confirmed:
         raise ValueError("Confirm an offline maintenance window before applying or repairing")
     with _exclusive_update_lock(project):
-        plan = project_update_preview(project, source)
+        plan = project_update_preview(project, source, official_stage=official_stage)
         if plan["preview_sha256"] != expected_preview_sha256:
             raise ValueError("Update preview changed; review a fresh preview")
         _require_offline(project, offline_confirmed)
@@ -1568,25 +1614,25 @@ def update_project_only(target: str | Path, source_root: str | Path, *, expected
         with _exclusive_memory(project, expected_memory) as connection:
             _require_offline(project, offline_confirmed)
             payload, _ = _prepare_journal(project, source, plan, connection)
-            _validate_journal(project, source, payload)
+            _validate_journal(project, source, payload, official_stage=official_stage)
             _publish_journal(project, payload)
             journal = (project / UPDATE_JOURNAL).read_bytes()
-            _run_forward(project, source, payload, journal, connection, freshly_prepared=True)
+            _run_forward(project, source, payload, journal, connection, freshly_prepared=True, official_stage=official_stage)
     return {"status": "updated", "from_release": plan["from_release"], "to_release": plan["to_release"],
             "desktop_discovery": "unverified", "claim_restore": "unverified"}
 
 
 def repair_project_only(target: str | Path, source_root: str | Path, *, expected_preview_sha256: str,
-                        offline_confirmed: bool) -> dict[str, Any]:
+                        offline_confirmed: bool, official_stage=None) -> dict[str, Any]:
     project = checked_directory(target, owned=True)
     source = checked_directory(source_root)
-    preliminary = project_recovery_preview(project, source)
+    preliminary = project_recovery_preview(project, source, official_stage=official_stage)
     if preliminary["preview_sha256"] != expected_preview_sha256:
         raise ValueError("Recovery preview changed; review a fresh preview")
     if not offline_confirmed:
         raise ValueError("Confirm an offline maintenance window before applying or repairing")
     with _exclusive_update_lock(project):
-        preview = project_recovery_preview(project, source)
+        preview = project_recovery_preview(project, source, official_stage=official_stage)
         if preview["preview_sha256"] != expected_preview_sha256:
             raise ValueError("Recovery preview changed; review a fresh preview")
         _require_offline(project, offline_confirmed)
@@ -1599,7 +1645,7 @@ def repair_project_only(target: str | Path, source_root: str | Path, *, expected
             raise ValueError("Recovery journal changed since preview")
         with _exclusive_recovery_memory(project, preview["memory"]) as connection:
             _require_offline(project, offline_confirmed)
-            _run_forward(project, source, payload, journal, connection)
+            _run_forward(project, source, payload, journal, connection, official_stage=official_stage)
     return {"status": "repaired", "to_release": payload["plan"]["to_release"],
             "desktop_discovery": "unverified", "claim_restore": "unverified"}
 
@@ -1707,9 +1753,9 @@ def _verify_old_release_complete(project: Path, payload: dict[str, Any], old_rec
 
 
 def rollback_project_only(target: str | Path, source_root: str | Path, *, expected_preview_sha256: str,
-                          offline_confirmed: bool) -> dict[str, Any]:
+                          offline_confirmed: bool, official_stage=None) -> dict[str, Any]:
     project, source = checked_directory(target, owned=True), checked_directory(source_root)
-    preliminary = project_recovery_preview(project, source)
+    preliminary = project_recovery_preview(project, source, official_stage=official_stage)
     if preliminary["preview_sha256"] != expected_preview_sha256:
         raise ValueError("Recovery preview changed; review a fresh preview")
     if preliminary["mode"] == "project-runtime-cleanup":
@@ -1717,14 +1763,14 @@ def rollback_project_only(target: str | Path, source_root: str | Path, *, expect
     if not offline_confirmed:
         raise ValueError("Confirm an offline maintenance window before applying or repairing")
     with _exclusive_update_lock(project):
-        preview = project_recovery_preview(project, source)
+        preview = project_recovery_preview(project, source, official_stage=official_stage)
         if preview["preview_sha256"] != expected_preview_sha256:
             raise ValueError("Recovery preview changed; review a fresh preview")
         _require_offline(project, offline_confirmed)
         payload = _load_journal(project)
         journal = (project / UPDATE_JOURNAL).read_bytes()
-        old, new, files = _validate_journal(project, source, payload)
-        rollback_clean = _json_bytes({"schema_version": 1, "journal_sha256": _sha(journal), "status": "rollback-clean"})
+        old, new, files = _validate_journal(project, source, payload, official_stage=official_stage)
+        rollback_clean = _marker_bytes(journal, "rollback-clean")
         if (_sha(journal) != preview["journal_sha256"] or os.path.lexists(project / UPDATE_COMMITTED) or
                 (os.path.lexists(project / UPDATE_CLEAN) and (project / UPDATE_CLEAN).read_bytes() != rollback_clean)):
             raise ValueError("Committed or changed update cannot be rolled back")

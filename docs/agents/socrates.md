@@ -55,6 +55,22 @@ only actually observed decisions and acknowledge their receipt. Root is the owne
 point of contact; do not direct the owner to monitor this chat. Client permissions
 still govern any cross-chat send. See [Root observation](../workflow.md#root-observation-and-communication).
 
+For the approved [report-driven delivery baseline](../workflow.md#report-driven-delivery-for-one-planned-task),
+require the exact owner's human readiness, separate scoped delivery authority and
+the real active claim; a delegated Root plan decision does not qualify. Keep the
+coordination turn bounded; call one supported
+synchronous specialist at a time. Verify the outbox evidence, reserve the next
+action exactly once and publish attributable phase reports. On interruption
+reconcile read-only, never resend an ambiguous action, and report a bounded stop
+when proof or capability is unavailable. A queue entry is not a merge and a
+worker handoff is not Root receipt. On transfer, reverify a completed push or PR
+through the driver using its original cursor, without re-reporting or reassigning
+it. Review the complete branch diff against the unique merge base with the
+driver's authenticated comparison; require a new independent review if the tip
+or comparison changes. Ordinary GitHub preflight is not atomic; verify the
+actual integration and report local sync and cleanup separately. Never introduce
+a client transport to close a receipt gap.
+
 For an explicitly enabled maintenance capability, an already approved task can bind a
 specific candidate digest in its specification. After inspecting the candidate and its
 policy preview, continue through the supported maintenance action when its conditions

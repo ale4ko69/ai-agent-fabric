@@ -531,9 +531,12 @@ def restrict_runtime_command(args: Any, project_root: Path) -> None:
     record = load_project_installation(project)
     if Path(__file__).resolve().parents[2] != Path(record["fabric_home"]) / "releases" / record["fabric_release"]:
         raise ValueError("Project runtime launcher is pinned to one release")
+    if (args.command == "project" and args.project_command in {"update", "recover"}
+            and args.source is None):
+        raise ValueError("Use the trusted installed/global dispatcher outside the target runtime for official update or recovery")
     allowed = {
         "detect", "detect-client", "preflight", "work", "launch", "start", "restore", "observe",
-        "recover-unicode-package", "memory", "guards", "socrates", "secret", "spec", "harness", "project",
+        "recover-unicode-package", "memory", "guards", "socrates", "secret", "spec", "harness", "project", "publish",
     }
     if args.command not in allowed or (
         args.command == "project" and args.project_command not in {"status", "context", "agent-context", "data", "export-tasks", "command-center", "tools", "command-preview", "codex-install", "codex-uninstall", "codex-recover", "codex-status", "copilot-install", "journal", "release-notes"}
