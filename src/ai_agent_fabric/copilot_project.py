@@ -39,10 +39,8 @@ def render_project_agents(
             "strict-tools-list": True,
         }
         instructions = [
-            "Use only the pinned Fabric launcher and project scope. Tools do not grant permissions.",
-            f"Load `project agent-context <project-root> --client copilot --role {role} --json` "
-            "before task work. Apply the project and role instructions only within Fabric gates; "
-            "report conflicts or unsupported capabilities and stop before acting.",
+            "Stay within the project scope and Fabric gates. Tools do not grant permissions. "
+            "Stop and report conflicting instructions or unsupported capabilities.",
             "Codex-specific directions in the companion apply only to Codex.",
         ]
         if role == "orchestrator":
@@ -53,10 +51,22 @@ def render_project_agents(
                 "task ownership and this real session has claimed the task. Never substitute "
                 "a Copilot session ID for a Codex thread ID. Report progress and decisions here."
             )
+            instructions.append(
+                "Only Socrates invokes the pinned Fabric launcher for task coordination. After "
+                "verifying the claim, load `project agent-context <project-root> --client copilot "
+                "--role orchestrator --json` before task work. Before delegating, use the same "
+                "command with the specialist's canonical role. Pass the verified project and "
+                "role, applicable instructions, and the request's objective, scope, inputs, "
+                "constraints and expected output in the handoff. Receive and verify the result "
+                "and record it in Fabric memory yourself."
+            )
         else:
             instructions.append(
-                "Only accept Fabric task work from its claimed Socrates session. "
-                "Never claim tasks or write durable memory."
+                "Only accept Fabric task work from its claimed Socrates session. Use the project "
+                "and role context supplied in its handoff. If required inputs are missing or "
+                "conflict with Fabric gates, report that to Socrates. Do not invoke the Fabric "
+                "launcher, claim tasks, or access Fabric memory directly. Return results to "
+                "Socrates for verification and recording."
             )
         if "bash-read-only" in profile["capabilities"]:
             instructions.append("Do not use shell: this adapter has no scoped read-only Bash tool.")

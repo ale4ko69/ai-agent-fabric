@@ -8,6 +8,7 @@ import sqlite3
 import sys
 
 from .clients import detect_client
+from .client_launch import LAUNCH_CLIENTS, launch_client
 from .capabilities import load_capabilities, unmet_requirements
 from .bootstrap import bash_install_plan, install_bash
 from .installer import load_project_profile, resolve_project_command
@@ -57,6 +58,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     work.add_argument("selector", nargs="?")
     work.add_argument("--home", type=Path, default=default_fabric_home())
     work.add_argument("--json", action="store_true")
+    launch = sub.add_parser(
+        "launch", help="Open a client for the current Fabric project",
+        description="Open a bound client without changing the binding or task state. Cloud is reserved for a future provider.",
+    )
+    launch.add_argument("client", choices=LAUNCH_CLIENTS)
     start = sub.add_parser("start", help="Preview or explicitly create one task package and request a separate Socrates chat", description="Requires a bound project. Without --apply, inspect the proposed package; --apply creates it and requests a separate Socrates chat.", epilog="Example: ai-agent-fabric start /path/to/project --title 'Fix error' --type small-bug --json. Next: review and use --apply, then claim the task in its Socrates chat.")
     start.add_argument("target", type=Path)
     start.add_argument("--title", required=True)
@@ -543,6 +549,8 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_init.add_argument("--preview", action="store_true")
     project_init.add_argument("--require-empty", action="store_true", help="Require an existing empty local folder before preview or binding")
     args = parser.parse_args()
+    if args.command == "launch":
+        args.target = project_runtime if project_runtime is not None else Path.cwd()
 
     def task_writer_thread(*, task_local: bool = True) -> str | None:
         binding = require_bound_project(args.target, args.home)
@@ -569,6 +577,15 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         require_bound_project(args.target, args.home)
         result = work_router(args.target, args.selector)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "launch":
+        try:
+            code = launch_client(args.target, args.client)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
+        if code:
+            raise SystemExit(128 - code if code < 0 else code)
     elif args.command == "start":
         require_bound_project(args.target, args.home)
         if args.new_product:

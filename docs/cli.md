@@ -157,6 +157,17 @@ chat ID for that task. This is operator-attested: Fabric does not stop a running
 client, authenticate chat IDs against either vendor, or revoke OS-level file access.
 New Product transfer is not supported.
 
+### Launch a client
+
+From the bound project root, run `ai-agent-fabric launch copilot` or
+`ai-agent-fabric launch codex`. The pinned launcher also accepts `launch <client>`
+and uses its own project regardless of the current directory. For a project-only
+installation, the selected client must have its project adapter installed.
+The command opens the local CLI in the project directory; it does not install an
+adapter, change the binding, create a task, or claim or transfer an existing task.
+`launch cloud` is reserved and reports that no provider is configured.
+See `ai-agent-fabric launch --help`.
+
 ### Discovering tools from either client
 
 Use the same pinned launcher from Codex or Copilot:

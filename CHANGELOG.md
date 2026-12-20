@@ -4,6 +4,16 @@ Entries summarize changes in the repository by the version declared in
 `pyproject.toml`. A source entry records code history. Use
 `project context <project> --json` to check the version a particular project runs.
 
+## 0.1.39.dev1 source
+
+- In Copilot, Socrates supplies Fabric context to specialists and records their
+  responses. Specialists no longer need to invoke the Fabric launcher.
+
+## 0.1.39.dev0 source
+
+- Added `launch copilot` and `launch codex` for opening a bound project's client
+  without changing the binding or task state. `launch cloud` is reserved.
+
 ## 0.1.38 source
 
 - Added project-local Codex and Copilot bindings sharing one memory and overlay.

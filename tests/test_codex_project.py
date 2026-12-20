@@ -24,7 +24,7 @@ try:
 except ImportError:
     jsonschema = None
 
-from ai_agent_fabric import codex_project, distribution, project_install
+from ai_agent_fabric import client_launch, codex_project, copilot_project, distribution, project_install
 from ai_agent_fabric.entrypoints import observe_tasks, restore_task, start_task
 from ai_agent_fabric.memory import claim_socrates_chat, record, transfer_socrates_chat
 from ai_agent_fabric.socrates import transition_step
@@ -56,6 +56,60 @@ class CodexProjectTest(unittest.TestCase):
             [sys.executable, "-I", "-S", "-B", str(self.project / project_install.LAUNCHER), *arguments],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
+
+    def test_pinned_launch_help_and_unavailable_client(self) -> None:
+        help_result = self.launcher("--help")
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("launch", help_result.stdout)
+        help_result = self.launcher("launch", "--help")
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("{copilot,codex,cloud}", help_result.stdout)
+
+        for client, message in (
+            ("cloud", "No Cloud provider is configured"),
+            ("copilot", "Client is not bound to this project: copilot"),
+            ("codex", "Codex adapter is not installed"),
+        ):
+            with self.subTest(client=client):
+                result = self.launcher("launch", client)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_copilot_delegates_fabric_context_and_memory_to_socrates_only(self) -> None:
+        agents = self.release / copilot_project.AGENT_DIRECTORY
+        for persona in codex_project.PERSONAS.values():
+            with self.subTest(persona=persona):
+                text = (agents / f"{persona}.agent.md").read_text(encoding="utf-8")
+                adapter = text.split("Canonical role:", 1)[0]
+                if persona == "socrates":
+                    self.assertIn("project agent-context <project-root> --client copilot", adapter)
+                    self.assertIn("specialist's canonical role", adapter)
+                    self.assertIn("record it in Fabric memory yourself", adapter)
+                else:
+                    self.assertNotIn("project agent-context", adapter)
+                    self.assertIn("context supplied in its handoff", adapter)
+                    self.assertIn("or access Fabric memory directly", adapter)
+        aristotle = (agents / "aristotle.agent.md").read_text(encoding="utf-8")
+        self.assertIn('tools: ["read", "search"]', aristotle)
+        self.assertIn("strict-tools-list: true", aristotle)
+
+    def test_launch_uses_selected_executable_and_preserves_project_state(self) -> None:
+        self.apply_adapter()
+        preview = copilot_project.copilot_project_preview(self.project)
+        copilot_project.install_copilot_project(self.project, expected_preview_sha256=preview["preview_sha256"])
+        files = [self.project / ".agent-fabric" / name for name in ("fabric-binding.json", "memory.db")]
+        before = [path.read_bytes() for path in files]
+        for client in ("codex", "copilot"):
+            with self.subTest(client=client):
+                binary = self.root / f"{client}.exe"
+                with (
+                    mock.patch.object(client_launch.shutil, "which", return_value=str(binary)) as which,
+                    mock.patch.object(client_launch.subprocess, "run", return_value=mock.Mock(returncode=7)) as run,
+                ):
+                    self.assertEqual(client_launch.launch_client(self.project, client), 7)
+                which.assert_called_once_with(client)
+                run.assert_called_once_with([str(binary)], cwd=self.project, check=False)
+        self.assertEqual([path.read_bytes() for path in files], before)
 
     def test_pinned_tool_catalog_resolves_named_project_commands_without_executing(self) -> None:
         profile_path = self.project / ".agent-fabric/profile.json"

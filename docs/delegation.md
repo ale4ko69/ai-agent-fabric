@@ -39,6 +39,13 @@ memory writes. For the real Socrates chat, the role is `orchestrator` and the
 lookup happens after identity verification and claim. A report or generated prompt
 does not itself prove actual Desktop discovery or behavioral compliance.
 
+For Copilot, claimed Socrates reads `project agent-context` for itself and for
+the target role, then passes the applicable context, objective, scope, inputs,
+constraints and expected output in the specialist handoff. The specialist returns
+its result to Socrates without invoking the launcher or accessing Fabric memory.
+Socrates verifies the response and submits and acknowledges the result. This does
+not add role instructions to the durable request envelope.
+
 ## Result envelope
 
 `delegation-result.schema.json` binds its target role, session, and `request_id` to one
