@@ -13,12 +13,12 @@ from .identifiers import is_safe_identifier
 
 from .project_state import state_path
 from .release_journal import capture_completion, output_baseline, verify_outputs
-from .task_specs import new_product_context, new_product_mvp_preview, package_path, workflow_steps, delegation_preview, implementation_readiness
+from .task_specs import _artifact_digests, _research_baseline_sha256, archived_package_path, new_product_context, new_product_mvp_preview, package_path, workflow_steps, delegation_preview, implementation_readiness
 
 
 SECRET_FIELD_MARKERS = {"token", "password", "secret", "apikey", "authorization", "credential", "privatekey"}
 CANONICAL_AGENTS = {"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance", "design"}
-MEMORY_SCHEMA_VERSION = 17
+MEMORY_SCHEMA_VERSION = 18
 SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 SAFE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 SECRET_VALUE_PATTERNS = (
@@ -154,6 +154,43 @@ CREATE TABLE IF NOT EXISTS guard_trace_outbox (
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'delivered')),
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   delivered_at TEXT
+);
+CREATE TABLE IF NOT EXISTS delivery_attempts (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  phase TEXT NOT NULL,
+  action_key TEXT NOT NULL UNIQUE,
+  intent_json TEXT NOT NULL,
+  started INTEGER NOT NULL DEFAULT 0 CHECK(started IN (0,1)),
+  receipt_json TEXT,
+  PRIMARY KEY(session_id, phase)
+);
+CREATE TABLE IF NOT EXISTS delivery_reports (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  report_id TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  UNIQUE(session_id, report_id)
+);
+CREATE INDEX IF NOT EXISTS delivery_reports_session ON delivery_reports(session_id, sequence);
+CREATE TABLE IF NOT EXISTS delivery_enrollments (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  revision_json TEXT NOT NULL,
+  binding_sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_authority_events (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES delivery_enrollments(session_id) ON DELETE CASCADE,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS delivery_authority_session ON delivery_authority_events(session_id, sequence);
+CREATE TABLE IF NOT EXISTS delivery_drivers (
+  session_id TEXT PRIMARY KEY REFERENCES delivery_enrollments(session_id) ON DELETE CASCADE,
+  calls INTEGER NOT NULL,
+  expires_at REAL NOT NULL,
+  last_at REAL NOT NULL,
+  exhausted INTEGER NOT NULL DEFAULT 0 CHECK(exhausted IN (0,1)),
+  stop_json TEXT
 );
 """
 
@@ -356,7 +393,8 @@ def _require_current_schema_connection(connection: sqlite3.Connection) -> None:
         raise ValueError("Guard v15 compatibility barrier is missing; manual recovery required")
     tables = {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     required_tables = {"sessions", "records", "delegation_requests", "result_outbox", "guard_failures", "guard_incidents_v16", "guard_outcomes", "task_lifecycles", "task_steps", "guard_trace_outbox", "socrates_chats",
-                       "project_journal", "journal_output_baselines", "journal_contribution_proofs"}
+                       "project_journal", "journal_output_baselines", "journal_contribution_proofs",
+                       "delivery_attempts", "delivery_reports", "delivery_enrollments", "delivery_authority_events", "delivery_drivers"}
     if not required_tables.issubset(tables):
         raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
     result_columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
@@ -735,6 +773,14 @@ def advance_task_step(
                     readiness = implementation_readiness(project_root, session_id)
                     if not readiness["ready"]:
                         raise ValueError("Implementation requires current approval: " + "; ".join(readiness["reasons"]))
+                phase = {"implementation": "freeze", "review": "review", "rollout": "root-report"}.get(step_id)
+                if closing and phase and connection.execute(
+                    "SELECT 1 FROM delivery_enrollments WHERE session_id=?", (session_id,),
+                ).fetchone():
+                    observed = _observe_delivery(connection, project_root, session_id)
+                    if (status != "done" or observed["status"] != "completed"
+                            or observed["report"]["phase"] != phase or delivery_guard_active(connection, session_id)):
+                        raise ValueError(f"Report-driven delivery requires current completed {phase} evidence")
                 connection.execute(
                     "UPDATE task_steps SET status=?, closure_artifact=?, closure_reason=? WHERE session_id=? AND step_id=?",
                     (status, closure_artifact, closure_reason, session_id, step_id),
@@ -979,7 +1025,7 @@ def _new_product_plan_request_diagnostic(
 
 def mark_request_dispatched(
     project_root: Path, idempotency_key: str, actor: str = "orchestrator", *,
-    session_id: str | None = None, thread_id: str | None = None,
+    session_id: str | None = None, thread_id: str | None = None, delivery_attempt: str | None = None,
 ) -> bool:
     """Record one hand-off without changing the request's immutable scope payload."""
     if actor != "orchestrator" or not _safe_identifier(idempotency_key):
@@ -1000,6 +1046,19 @@ def mark_request_dispatched(
                 _require_socrates_owner(connection, row["session_id"], thread_id)
             if row["status"] == "dispatched":
                 return False
+            if row["agent"] in {"dev", "review"} and connection.execute(
+                "SELECT 1 FROM delivery_enrollments WHERE session_id=?", (row["session_id"],),
+            ).fetchone():
+                from .socrates import require_specialist_reservation
+
+                require_specialist_reservation(
+                    connection, project_root, row["session_id"], row["agent"],
+                    idempotency_key, thread_id, delivery_attempt,
+                )
+                connection.execute("UPDATE delivery_attempts SET started=1 WHERE session_id=? AND action_key=?",
+                                   (row["session_id"], delivery_attempt))
+            elif delivery_attempt is not None:
+                raise ValueError("Delivery reservation provided for an unenrolled request")
             if row["agent"] == "plan":
                 diagnostic = _new_product_plan_request_diagnostic(
                     connection, project_root, row["session_id"], json.loads(row["payload_json"]),
@@ -1204,7 +1263,192 @@ def observe_task_memory(
     with _restore_read(project_root, session_id) as (connection, path, _):
         lifecycle, chat, steps = _restore_lifecycle_rows(connection, session_id)
         observation = _observe_continuation(connection, path, session_id, lifecycle, chat, steps)
+        observation["delivery"] = _observe_delivery(connection, project_root, session_id)
     return _restore_lifecycle_payload(lifecycle, project_root, session_id), dict(chat) if chat is not None else None, observation
+
+
+# Separate from the general checklist: a rollout pointer is not proof of delivery.
+DELIVERY_PHASES = ("implementation", "freeze", "review", "publish", "pr", "merge", "sync", "cleanup", "root-report")
+
+
+@contextmanager
+def delivery_write(project_root: Path, session_id: str, client: str, thread_id: str) -> Iterator[tuple[sqlite3.Connection, dict]]:
+    connection = connect(project_root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            claim = delivery_claim(connection, session_id)
+            if claim is None or (claim["client"], claim["thread_id"]) != (client, thread_id):
+                raise PermissionError("Delivery writes require the current verified Socrates claim")
+            yield connection, claim
+    finally:
+        connection.close()
+
+
+def delivery_claim(connection: sqlite3.Connection, session_id: str) -> dict | None:
+    chat = connection.execute("SELECT * FROM socrates_chats WHERE session_id=?", (session_id,)).fetchone()
+    record = connection.execute(
+        "SELECT id, kind, actor, summary, evidence_json FROM records WHERE session_id=? "
+        "AND kind IN ('socrates-chat-claimed', 'socrates-chat-transferred') ORDER BY id DESC LIMIT 1", (session_id,),
+    ).fetchone()
+    if (chat is None or chat["status"] != "claimed" or chat["client"] not in ("codex", "copilot", "claude")
+            or not _safe_identifier(chat["thread_id"]) or record is None
+            or not _claim_record_matches(record, session_id, chat["client"], chat["thread_id"])):
+        return None
+    return {"client": chat["client"], "thread_id": chat["thread_id"], "generation": record["id"]}
+
+
+def delivery_guard_active(connection: sqlite3.Connection, session_id: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM guard_failures f WHERE f.session_id=? AND "
+        "(f.status IN ('open','blocked','escalated') OR (f.status='retrying' AND EXISTS "
+        "(SELECT 1 FROM guard_incidents_v16 i WHERE i.session_id=f.session_id AND i.guard=f.guard "
+        "AND i.incident_id=f.incident_id AND i.status='retrying'))) "
+        "AND NOT EXISTS (SELECT 1 FROM guard_resolutions WHERE failure_key=f.idempotency_key)", (session_id,),
+    ).fetchone() is not None
+
+
+def delivery_intent(connection: sqlite3.Connection, session_id: str, phase: str) -> dict | None:
+    row = connection.execute("SELECT intent_json FROM delivery_attempts WHERE session_id=? AND phase=?",
+                             (session_id, phase)).fetchone()
+    return json.loads(row["intent_json"]) if row is not None else None
+
+
+def read_delivery_intent(project_root: Path, session_id: str, phase: str) -> dict | None:
+    with _restore_read(project_root, session_id) as (connection, _, _session):
+        return delivery_intent(connection, session_id, phase)
+
+
+def delivery_authority_event(connection: sqlite3.Connection, session_id: str) -> dict | None:
+    row = connection.execute(
+        "SELECT sequence, payload_json FROM delivery_authority_events WHERE session_id=? ORDER BY sequence DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    return {**json.loads(row["payload_json"]), "sequence": row["sequence"]} if row is not None else None
+
+
+def check_delivery_enrollment(connection: sqlite3.Connection, session_id: str, revision: dict,
+                              binding_sha256: str) -> None:
+    row = connection.execute("SELECT * FROM delivery_enrollments WHERE session_id=?", (session_id,)).fetchone()
+    if (row is None or json.loads(row["revision_json"]) != revision or row["binding_sha256"] != binding_sha256):
+        raise PermissionError("Delivery requires enrollment under the exact current revision and binding")
+
+
+def delivery_revision(project_root: Path, session_id: str, *, archive: bool = False) -> dict:
+    package = archived_package_path(project_root, session_id) if archive else package_path(project_root, session_id)
+    revision = {}
+    for name in ("kepler", "approval"):
+        path = (package / f"{name}.json").resolve(strict=True)
+        if path.parent != package.resolve():
+            raise ValueError("Delivery revision artifacts must belong to this task")
+        raw = path.read_bytes()
+        revision[f"{name}_sha256"] = hashlib.sha256(raw).hexdigest()
+        if name == "kepler":
+            verdict = json.loads(raw)
+            for field in ("spec_revision", "plan_revision"):
+                if not isinstance(verdict, dict) or type(verdict.get(field)) is not int or verdict[field] < 1:
+                    raise ValueError("Invalid delivery revision")
+                revision[field] = verdict[field]
+            if archive and verdict.get("artifact_digests") != _artifact_digests(package, _research_baseline_sha256(verdict)):
+                raise ValueError("Archived reviewed artifacts changed")
+    return revision
+
+
+def delivery_binding_digest(project_root: Path) -> str:
+    return hashlib.sha256(state_path(project_root, "fabric-binding.json").read_bytes()).hexdigest()
+
+
+def delivery_evidence(project_root: Path, session_id: str, refs: Any, *, archive: bool = False) -> list[Path]:
+    """Check digest-pinned evidence below this task's evidence directory."""
+    project_root = project_root.resolve()
+    package = package_path(project_root, session_id)
+    evidence = (package / "evidence").relative_to(project_root).as_posix()
+    directory = (archived_package_path(project_root, session_id) if archive else package) / "evidence"
+    if not isinstance(refs, list) or len(refs) > 16:
+        raise ValueError("Delivery evidence must be a bounded list of artifact references")
+    paths: list[Path] = []
+    for ref in refs:
+        if not isinstance(ref, dict) or ref.keys() != {"path", "sha256"} or not _safe_path_reference(ref["path"]):
+            raise ValueError("Invalid delivery evidence reference")
+        if not ref["path"].startswith(evidence + "/"):
+            raise ValueError("Delivery evidence must belong to this task")
+        path = (directory / ref["path"][len(evidence) + 1:]).resolve(strict=True)
+        if (directory not in path.parents or path in paths or not path.is_file() or path.stat().st_size > 4_000_000
+                or hashlib.sha256(path.read_bytes()).hexdigest() != ref["sha256"]):
+            raise ValueError("Delivery evidence is duplicated, escapes the task, or has changed")
+        paths.append(path)
+    return paths
+
+
+def delivery_reports(connection: sqlite3.Connection, session_id: str) -> list[dict]:
+    rows = connection.execute(
+        "SELECT sequence, payload_json FROM delivery_reports WHERE session_id=? ORDER BY sequence", (session_id,),
+    )
+    return [{**json.loads(row["payload_json"]), "sequence": row["sequence"]} for row in rows]
+
+
+def _observe_delivery(connection: sqlite3.Connection, project_root: Path, session_id: str) -> dict:
+    claim = delivery_claim(connection, session_id)
+    reports = delivery_reports(connection, session_id)
+    report = reports[-1] if reports else None
+    attempts = connection.execute("SELECT * FROM delivery_attempts WHERE session_id=?", (session_id,)).fetchall()
+    completed = {r["attempt"] for r in reports if r["status"] == "completed"}
+    unresolved = next(({"phase": row["phase"], "action_key": row["action_key"], "state": "possibly-sent"}
+                       for row in attempts if row["action_key"] not in completed), None)
+    enrolled = connection.execute("SELECT 1 FROM delivery_enrollments WHERE session_id=?", (session_id,)).fetchone() is not None
+    result = {"status": "unknown", "reason": "no-phase-report", "report": report, "enrolled": enrolled,
+              "claim": claim, "revision": None, "unresolved_attempt": unresolved,
+              "next_action": None, "root_receipt": "unconfirmed"}
+    driver = connection.execute("SELECT calls, expires_at, exhausted, stop_json FROM delivery_drivers WHERE session_id=?",
+                                (session_id,)).fetchone()
+    if driver is not None:
+        result["driver"] = {"calls": driver["calls"], "expires_at": driver["expires_at"],
+                            "exhausted": bool(driver["exhausted"]),
+                            "stop": json.loads(driver["stop_json"]) if driver["stop_json"] is not None else None}
+    try:
+        archive = archived_package_path(project_root, session_id).is_dir()
+        result["revision"] = delivery_revision(project_root, session_id, archive=archive)
+        if report is None:
+            return result
+        if (claim is None or report["claim"] != claim or report["revision"] != result["revision"]
+                or report["binding_sha256"] != delivery_binding_digest(project_root)):
+            raise ValueError("claim-or-revision-changed")
+        if not archive:
+            readiness = implementation_readiness(project_root, session_id)
+            if not readiness["ready"] or readiness.get("decision_source") != "human":
+                raise ValueError("owner-readiness-changed")
+        # Recheck the last accepted proof in every phase, not a historical status
+        # that may already have been replaced by stronger evidence.
+        for item in {r["phase"]: r for r in reports}.values():
+            delivery_evidence(project_root, session_id, item["evidence"], archive=archive)
+            if "machine_evidence" in item:
+                observed = hashlib.sha256(json.dumps(item["facts"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                if item["machine_evidence"] != {"attempt": item["attempt"], "facts_sha256": observed}:
+                    raise ValueError("Machine evidence changed")
+        for row in attempts:
+            intent = json.loads(row["intent_json"])
+            delivery_evidence(project_root, session_id, intent["evidence"], archive=archive)
+    except (OSError, ValueError, AttributeError, TypeError):
+        if report is not None:
+            result.update(status="stale", reason="claim-revision-or-evidence-changed",
+                          next_action="reconcile-with-current-claim")
+        return result
+    result.update(status=report["status"], reason=report.get("reason"), next_action=report.get("next_action"))
+    latest_by_phase = {r["phase"]: r for r in reports}
+    merged = latest_by_phase.get("merge", {})
+    if merged.get("status") == "completed":
+        result["integration"] = {"report_id": merged["report_id"], "facts": merged["facts"],
+                                 "sync": latest_by_phase.get("sync", {}).get("status", "not-reported"),
+                                 "cleanup": latest_by_phase.get("cleanup", {}).get("status", "not-reported")}
+    if report["status"] == "completed":
+        result["next_action"] = next((p for p in DELIVERY_PHASES if latest_by_phase.get(p, {}).get("status") != "completed"),
+                                     "root-read-and-report")
+    elif unresolved is not None and report["status"] == "in-progress":
+        result["next_action"] = "reconcile-reserved-action"
+    if delivery_guard_active(connection, session_id) and report["phase"] != "root-report":
+        result["next_action"] = "inspect-guard-before-progression"
+    return result
 
 
 def _observe_continuation(

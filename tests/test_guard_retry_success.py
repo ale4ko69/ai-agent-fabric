@@ -124,7 +124,7 @@ class GuardRetrySuccessTest(unittest.TestCase):
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             migrate_connection(db)
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 17)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], memory.MEMORY_SCHEMA_VERSION)
             self.assertEqual(db.execute("SELECT incident_id FROM guard_incidents_v15").fetchone()[0], "incident-1")
             db.rollback()
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
@@ -161,7 +161,7 @@ class GuardRetrySuccessTest(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 old.migrate_connection(db)
             db.rollback()
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 17)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], memory.MEMORY_SCHEMA_VERSION)
             self.assertEqual(db.execute("SELECT type FROM sqlite_master WHERE name='guard_incidents'").fetchone()[0], "view")
         finally:
             db.close()

@@ -185,8 +185,44 @@ In JSON mode a resolution failure returns exit code `1` and `error.code`.
 
 ### Project-only update and recovery
 
-From the trusted target-release checkout, preview and apply use a source runner;
-the old pinned launcher cannot perform the update:
+Use an up-to-date installed Fabric dispatcher **outside** the target runtime.
+With no `--source`, the default is a read-only target preview from the highest
+numeric official stable release with the uploaded ZIP and `fabric-release.json`.
+The preview reports the installed and exact proposed versions, release and asset
+identities, and excluded releases. It uses a private per-user cache outside the
+target and requires a configured `github.com` login. GitHub's editable “Latest”
+label and generated source archives are not used. If the selected complete
+release cannot be verified or is incompatible, the command stops rather than
+falling back to an older release.
+
+```bash
+ai-agent-fabric project update <target> --json
+ai-agent-fabric project update <target> --apply --expected-preview-sha256 <preview_sha256> --offline-confirmed --json
+ai-agent-fabric project recover <target> --preview --json
+ai-agent-fabric project recover <target> --repair --expected-preview-sha256 <recovery_preview_sha256> --offline-confirmed --json
+ai-agent-fabric project recover <target> --rollback --expected-preview-sha256 <recovery_preview_sha256> --offline-confirmed --json
+```
+
+Apply never reselects latest. It uses the exact preview receipt; recovery uses
+the receipt bound to the interrupted journal and a new recovery preview digest.
+Retain the cache receipts through update and recovery. A missing stage may be
+refetched only from the same release and asset IDs with identical verified bytes.
+The target stays offline throughout apply or recovery; the trusted dispatcher
+may still contact the official API. These commands neither execute a downloaded
+runner nor install Fabric globally or activate clients. If an older target
+launcher says to use “trusted source recovery” after an interrupted **official**
+update, use the installed command above without `--source`.
+Official update requires an anchored, private cache. Native Windows
+uses the current user's local profile on fixed NTFS, with owner-only cache ACLs
+and handle-relative writes. Effective ACLs that let untrusted principals detach
+or replace a cache ancestor are rejected. Redirected, reparse-backed or unsupported storage,
+unsafe ownership or ACLs, and unconfirmed metadata durability stop the operation
+rather than falling back to pathname writes. This does not change explicit
+trusted-source update support. Direct use of the installed Python dispatcher
+requires `python -I -S -B <fabric-home>/bin/ai-agent-fabric.py`.
+
+Explicit local, development and offline-source updates still use the runner
+belonging to the selected trusted target-release checkout:
 
 ```bash
 python -I -S -B scripts/run-fabric.py project update <target> --source . --preview --json
@@ -221,6 +257,54 @@ recovery. The recovery preview requires the same trusted source; rollback is onl
 available while memory still matches the recorded pre-update state. See the
 [project-only update and recovery limitations](global-distribution.md#updating-a-project-only-runtime),
 including cases that require manual inspection.
+
+### Explicit official Publish
+
+Run `ai-agent-fabric publish` from the official checkout root, using the installed
+dispatcher or that checkout's verified pinned project runtime. No version
+argument is needed. Publish is separate from delivery: merging to `main` does
+not publish. A fresh invocation requires both local `HEAD` and `origin/main`
+to match GitHub's current `main`; the command does not fetch or change Git
+configuration. It uses the configured GitHub actor and dispatches the
+registered workflow at most once per explicit invocation. Success prints the
+verified stable version and the exact run and release links. An independently
+verified release for the same commit is reported as `pre-existing`, not adopted
+as a caller's dispatch receipt.
+
+Publish does not maintain a local invocation ledger. Preserve any known prior
+evidence; a known possibly-sent attempt is reconcile-only. A negative
+repository read only describes visible GitHub evidence; it does not prove
+that an earlier POST cannot still land. Keep the attributable
+`possibly-sent` event on stderr and the final JSON result in the caller's
+retained record. Use `publish --prior-outcome <json>` to carry known unresolved
+output across restarts or a change of `main`. This is read-only and never
+accepts a supplied file as a trusted dispatch receipt. `publish --reconcile-only`
+never sends and can also inspect repository evidence without a caller receipt.
+Do not submit another request to work around a known unresolved attempt.
+Without retained launch history, a distinct explicit request can start a
+competing run, not another release for the same commit.
+
+The Actions title is literally `Publish`; it is not run identity. Only the
+original official run on the selected `main` may create the annotated
+`refs/tags/fabric-publish-commit/<full-sha>` claim. A successful create receipt
+and exact readback are required before the version ref, draft, uploads or
+promotion. The claim is the sole marker for new publications and binds the
+exact run, attempt, actor,
+invocation, commit, and selected version. Occupied, denied, or ambiguous
+creates are never adopted, reclaimed or replayed. Workflow serialization does
+not prevent outside writers or guarantee a queued run executes. The claim
+protects the cooperating official producer.
+
+The caller verifies the original attempt-1 endpoint, the exact commit claim,
+the unique public release and both assets by exact IDs and bytes. Both exact
+and repository-only verification also check the declared source, generated
+runtime manifest and exact file set. A rerun does not replace attempt 1.
+Older formats must independently satisfy their own marker and run bindings;
+lightweight markers also require the exact legacy title. Missing or malformed
+claim data never falls back to an older format. A lost receipt, failed or canceled run,
+observation timeout, or partial release remains unresolved. Keep the reported
+IDs; do not rerun or delete a marker, claim, tag or draft to force a retry.
+Repository provenance and checksums are not signatures.
 
 ### Separate project Codex adapter
 

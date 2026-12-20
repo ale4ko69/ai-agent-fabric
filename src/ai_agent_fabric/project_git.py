@@ -20,6 +20,7 @@ MEMORY_SIDECARS = tuple(MEMORY_PATH + suffix for suffix in ("-journal", "-wal", 
 def _git(
     project: Path, environment: Environment, *arguments: str,
     data: bytes | None = None, allowed: tuple[int, ...] = (0,),
+    timeout: float = 30,
 ) -> bytes:
     git = shutil.which("git")
     if git is None:
@@ -31,7 +32,7 @@ def _git(
     env.update({"GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "MSYS2_ARG_CONV_EXCL": "*"})
     try:
         result = subprocess.run(
-            command, input=data, env=env, capture_output=True, check=False, timeout=30,
+            command, input=data, env=env, capture_output=True, check=False, timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
         raise ValueError(f"Git timed out while inspecting the target ({arguments[0]})") from error

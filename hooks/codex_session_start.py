@@ -36,36 +36,45 @@ def _find_project(cwd: object) -> Path | None:
 def _fabric_launcher() -> Path:
     home = os.environ.get("AI_AGENT_FABRIC_HOME")
     if home:
-        return Path(home) / "bin" / "ai-agent-fabric.py"
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "AI-Agent-Fabric" / "bin" / "ai-agent-fabric.py"
-    return Path.home() / ".local" / "share" / "ai-agent-fabric" / "bin" / "ai-agent-fabric.py"
+        root = Path(home).expanduser()
+    elif os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        root = (Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local") / "AI-Agent-Fabric"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        root = (Path(xdg) if xdg else Path.home() / ".local" / "share") / "ai-agent-fabric"
+    return root / "bin" / "ai-agent-fabric.py"
 
 
 def _safe(value: object, limit: int = 96) -> str:
     return _SAFE_TEXT.sub("?", str(value)).replace("\r", " ").replace("\n", " ").strip()[:limit]
 
 
-def _active_tasks(project: Path) -> list[dict[str, str]]:
-    launcher = _fabric_launcher()
-    if not launcher.is_file():
-        return []
+def _active_tasks(project: Path) -> list[dict[str, str]] | None:
+    """Return None for unavailable discovery, not for a successful empty picker."""
     try:
+        launcher = _fabric_launcher()
+        if not launcher.is_file():
+            return None
         result = subprocess.run(
-            [sys.executable, str(launcher), "restore", str(project), "--json"],
+            [sys.executable, "-I", "-S", "-B", "-X", "utf8", str(launcher), "restore", str(project), "--json"],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=7,
         )
-        payload: Any = json.loads(result.stdout) if result.returncode == 0 else {}
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        return []
+        if result.returncode != 0:
+            return None
+        payload: Any = json.loads(result.stdout)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        return None
     tasks = payload.get("tasks") if isinstance(payload, dict) else None
-    if not isinstance(tasks, list):
-        return []
-    return [task for task in tasks if isinstance(task, dict)]
+    if not isinstance(tasks, list) or payload.get("route") != ("select-task" if tasks else "start"):
+        return None
+    if not all(isinstance(task, dict) and all(isinstance(task.get(key), str) and task[key]
+                                              for key in ("id", "title")) for task in tasks):
+        return None
+    return tasks
 
 
 def main() -> None:
@@ -77,7 +86,12 @@ def main() -> None:
     if project is None:
         return
     tasks = _active_tasks(project)
-    if not tasks:
+    if tasks is None:
+        context = (
+            "AI Agent Fabric trusted SessionStart hook (read-only): active task discovery failed. "
+            "Task state is unknown; verify it with the bound Fabric dispatcher before routing."
+        )
+    elif not tasks:
         context = (
             "AI Agent Fabric trusted SessionStart hook (read-only): this is a bound project with no active "
             "task record visible. Use `start` only after the user states the new task."

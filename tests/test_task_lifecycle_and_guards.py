@@ -1135,6 +1135,24 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
         restored = restore_task(self.project, "hook-task")
         self.assertEqual([record["kind"] for record in restored["memory"]["records"]], ["task-started"])
 
+    def test_codex_session_start_distinguishes_empty_picker_from_missing_dispatcher(self) -> None:
+        hook = SOURCE_ROOT / "hooks" / "codex_session_start.py"
+
+        def context(home):
+            result = subprocess.run(
+                [sys.executable, str(hook)], input=json.dumps({"cwd": str(self.project)}),
+                capture_output=True, text=True, check=True,
+                env={**os.environ, "AI_AGENT_FABRIC_HOME": str(home)},
+            )
+            return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+
+        self.assertIn("no active task record visible", context(self.home))
+        failure = context(self.home / "missing")
+        self.assertIn("Task state is unknown", failure)
+        self.assertNotIn("no active task", failure)
+        (self.project / ".agent-fabric/fabric-binding.json").write_text("{", encoding="utf-8")
+        self.assertEqual(context(self.home), failure)
+
     def test_guard_failure_is_durable_idempotent_and_distinct_from_harness_signals(self) -> None:
         start_task(self.project, "Example task", "small-bug", "example-task")
         evidence = self.project / "docs/specs/active/example-task/evidence"

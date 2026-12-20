@@ -50,7 +50,7 @@ def exclusive_lock(handle: int):
 
 
 @contextmanager
-def private_descriptor():
+def private_descriptor(*, directory: bool = True):
     """Create an owner-only protected descriptor for the current Windows user."""
     if os.name != 'nt':
         raise ValueError('unsupported platform')
@@ -76,7 +76,8 @@ def private_descriptor():
         sid = ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0]
         if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(sid_text)):
             raise OSError('current identity unavailable')
-        sddl = f'O:{sid_text.value}D:P(A;OICI;FA;;;{sid_text.value})'
+        inheritance = 'OICI' if directory else ''
+        sddl = f'O:{sid_text.value}D:P(A;{inheritance};FA;;;{sid_text.value})'
         if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor), None):
             raise OSError('private descriptor unavailable')
         yield descriptor.value
@@ -114,28 +115,35 @@ def verify_descriptor(handle: int, expected: int):
                 kernel.LocalFree(item)
 
 
-def write_and_flush(handle: int, data: bytes):
+def write_bytes(handle: int, data: bytes):
     if os.name != 'nt' or not isinstance(data, bytes):
         raise ValueError('unsupported write')
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
-    kernel.FlushFileBuffers.argtypes = [wintypes.HANDLE]
     for offset in range(0, len(data), 1024 * 1024):
         chunk = data[offset:offset + 1024 * 1024]
         buffer = ctypes.create_string_buffer(chunk)
         written = wintypes.DWORD()
         if not kernel.WriteFile(handle, buffer, len(chunk), ctypes.byref(written), None) or written.value != len(chunk):
             raise OSError('export write failed')
-    if not kernel.FlushFileBuffers(handle):
+
+
+def write_and_flush(handle: int, data: bytes):
+    write_bytes(handle, data)
+    if not _flush(handle):
         raise OSError('export flush failed')
 
 
-def flush_directory(handle: int):
+def _flush(handle: int):
     if os.name != 'nt':
         raise ValueError('unsupported platform')
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.FlushFileBuffers.argtypes = [wintypes.HANDLE]
-    if not kernel.FlushFileBuffers(handle):
+    return kernel.FlushFileBuffers(handle)
+
+
+def flush_directory(handle: int):
+    if not _flush(handle):
         raise OSError('export replacement visible but directory durability uncertain')
 
 
@@ -183,7 +191,7 @@ def delete_on_close(handle: int):
         raise OSError('temporary export cleanup failed')
 
 
-def replace_relative(handle: int, parent_handle: int, name: str):
+def replace_relative(handle: int, parent_handle: int, name: str, *, replace: bool = True):
     """Rename a held, flushed temp handle relative to its held directory."""
     if os.name != 'nt' or not isinstance(name, str) or not name or name in ('.', '..') or any(c in name for c in '/\\:') or '\x00' in name:
         raise ValueError('unsupported relative name')
@@ -193,9 +201,10 @@ def replace_relative(handle: int, parent_handle: int, name: str):
 
     class _RenameInfo(ctypes.Structure):
         _fields_ = [('replace', wintypes.BOOL), ('root', wintypes.HANDLE), ('length', wintypes.DWORD),
-                    ('name', ctypes.c_wchar * (len(name) + 1))]
+                    ('name', ctypes.c_ubyte * (len(encoded) + 2))]
 
-    info = _RenameInfo(True, parent_handle, len(encoded), name)
+    info = _RenameInfo(replace, parent_handle, len(encoded))
+    ctypes.memmove(ctypes.addressof(info) + _RenameInfo.name.offset, encoded, len(encoded))
     native = ctypes.WinDLL('ntdll', use_last_error=True)
     native.NtSetInformationFile.argtypes = [wintypes.HANDLE, ctypes.POINTER(_IOStatus), ctypes.c_void_p, wintypes.ULONG, ctypes.c_int]
     native.NtSetInformationFile.restype = ctypes.c_long
@@ -205,7 +214,8 @@ def replace_relative(handle: int, parent_handle: int, name: str):
 
 
 def open_relative(parent_handle: int, name: str, *, directory: bool, create: bool,
-                  desired_access: int, sharing: int, security_descriptor: int | None = None) -> int:
+                  desired_access: int, sharing: int, security_descriptor: int | None = None,
+                  write_through: bool = False) -> int:
     """Open exactly one ordinary child relative to a verified held directory.
 
     The returned handle belongs to the caller. Fail closed on NT errors or a
@@ -214,14 +224,15 @@ def open_relative(parent_handle: int, name: str, *, directory: bool, create: boo
     if os.name != 'nt' or not isinstance(name, str) or not name or name in ('.', '..') or any(c in name for c in '/\\:') or '\x00' in name:
         raise ValueError('unsupported relative name')
     return _open_nt(parent_handle, name, directory=directory, create=create, desired_access=desired_access,
-                    sharing=sharing, security_descriptor=security_descriptor)
+                    sharing=sharing, security_descriptor=security_descriptor, write_through=write_through)
 
 
-def _open_nt(parent_handle, name, *, directory, create, desired_access, sharing, security_descriptor=None):
+def _open_nt(parent_handle, name, *, directory, create, desired_access, sharing, security_descriptor=None,
+             write_through=False):
     encoded = name.encode('utf-16-le')
     if len(encoded) > 510:
         raise ValueError('relative name too long')
-    buffer = ctypes.create_unicode_buffer(name)
+    buffer = ctypes.create_string_buffer(encoded + b'\x00\x00')
     unicode_name = _UnicodeString(len(encoded), len(encoded) + 2, ctypes.cast(buffer, wintypes.LPWSTR))
     attributes = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), parent_handle, ctypes.pointer(unicode_name),
                                    0x40, security_descriptor, None)
@@ -234,7 +245,7 @@ def _open_nt(parent_handle, name, *, directory, create, desired_access, sharing,
                                    wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
     native.NtCreateFile.restype = ctypes.c_long
     # FILE_OPEN_REPARSE_POINT with one component; synchronous handle.
-    options = 0x00200000 | 0x20 | (0x1 if directory else 0x40)
+    options = 0x00200000 | 0x20 | (0x1 if directory else 0x40) | (0x2 if write_through else 0)
     status = native.NtCreateFile(ctypes.byref(output), desired_access | 0x00100080, ctypes.byref(attributes),
                                  ctypes.byref(status_block), None, 0x80, sharing,
                                  2 if create else 1, options, None, 0)

@@ -27,6 +27,55 @@ from ai_agent_fabric.distribution import (
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
+class InstalledLauncherIntegrityTests(unittest.TestCase):
+    def test_python_dispatcher_verifies_exact_runtime_before_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            release = home / "releases" / "fixture"
+            package = release / "src" / "ai_agent_fabric"
+            package.mkdir(parents=True)
+            writes = {
+                package / "__init__.py": b"",
+                package / "__main__.py": (
+                    "import os, sys\n"
+                    "def main(*, installed_dispatch=False):\n"
+                    "    assert installed_dispatch\n"
+                    "    print('verified fixture')\n"
+                    "    if os.name == 'nt':\n"
+                    "        print('Проверено')\n"
+                    "        print('Диагностика', file=sys.stderr)\n"
+                ).encode("utf-8"),
+            }
+            for path, data in writes.items():
+                path.write_bytes(data)
+            manifest = json.dumps({"schema_version": 2, "version": "fixture", "files": {
+                path.relative_to(release).as_posix(): hashlib.sha256(data).hexdigest()
+                for path, data in writes.items()
+            }}).encode()
+            (release / "release-manifest.json").write_bytes(manifest)
+            (home / "installation.json").write_text(json.dumps(
+                {"schema_version": 1, "fabric_home": str(home), "current_release": "fixture",
+                 "releases": [{"version": "fixture", "path": "releases/fixture",
+                               "manifest_sha256": hashlib.sha256(manifest).hexdigest()}]}), encoding="utf-8")
+            distribution._write_global_launcher(home)
+            launcher = home / "bin/ai-agent-fabric.py"
+            poison = home / "poison"
+            poison.mkdir()
+            (poison / "sitecustomize.py").write_text("raise SystemExit('untrusted site loaded')\n", encoding="utf-8")
+            command = [sys.executable, "-I", "-S", "-B", str(launcher)]
+            result = subprocess.run(command, capture_output=True, check=True,
+                                    env={**os.environ, "PYTHONPATH": str(poison), "PYTHONIOENCODING": "cp1252"})
+            self.assertEqual(result.stdout.decode("utf-8").splitlines(),
+                             ["verified fixture", "Проверено"] if os.name == "nt" else ["verified fixture"])
+            self.assertEqual(result.stderr.decode("utf-8").splitlines(),
+                             ["Диагностика"] if os.name == "nt" else [])
+            (package / "__init__.py").write_text("raise SystemExit('unverified package ran')\n", encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("refused to import runtime", result.stderr)
+            self.assertNotIn("unverified package ran", result.stderr)
+
+
 class DistributionLifecycleTest(unittest.TestCase):
     def test_global_release_and_binding_keep_existing_adapter_contract(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -187,7 +236,7 @@ class DistributionLifecycleTest(unittest.TestCase):
             marker = root / "poisoned-bytecode-executed"
             environment = os.environ.copy()
             environment["F_M"] = str(marker)
-            base = [sys.executable, str(home / "bin/ai-agent-fabric.py"), "distribution", "install-release", str(target_source), "--home", str(home), "--version", "test-new", "--json"]
+            base = [sys.executable, "-I", "-S", "-B", str(home / "bin/ai-agent-fabric.py"), "distribution", "install-release", str(target_source), "--home", str(home), "--version", "test-new", "--json"]
             preview = json.loads(subprocess.run(base + ["--preview"], capture_output=True, text=True, check=True, env=environment).stdout)
             self.assertIn(str(home / "releases/test-new/docs/target-only.md"), preview["paths"])
             self.assertFalse((home / "releases/test-new").exists())
@@ -254,7 +303,7 @@ class DistributionLifecycleTest(unittest.TestCase):
             bind_project(project, "test-digest", "codex", home)
             candidate = {"task_id": "future-task", "paths": ["docs/example.md"], "commands": [], "delivery": [], "evidence": ["evidence.md"]}
             (project / "candidate.json").write_text(json.dumps(candidate), encoding="utf-8")
-            result = subprocess.run([sys.executable, str(home / "bin/ai-agent-fabric.py"), "harness", "maintenance-digest", str(project), "--candidate", "candidate.json", "--home", str(home), "--json"], capture_output=True, text=True, check=True)
+            result = subprocess.run([sys.executable, "-I", "-S", "-B", str(home / "bin/ai-agent-fabric.py"), "harness", "maintenance-digest", str(project), "--candidate", "candidate.json", "--home", str(home), "--json"], capture_output=True, text=True, check=True)
             output = json.loads(result.stdout)
             expected = hashlib.sha256(json.dumps(candidate, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
             self.assertEqual(output["candidate_sha256"], expected)
@@ -271,7 +320,7 @@ class DistributionLifecycleTest(unittest.TestCase):
             environment["PYTHONIOENCODING"] = "cp1252"
             environment["AI_AGENT_FABRIC_HOME"] = str(home)
             result = subprocess.run(
-                [sys.executable, str(home / "bin/ai-agent-fabric.py"), "start", str(project), "--title", "Проверить и упорядочить каталог компонентов", "--type", "small-bug", "--apply", "--json"],
+                [sys.executable, "-I", "-S", "-B", str(home / "bin/ai-agent-fabric.py"), "start", str(project), "--title", "Проверить и упорядочить каталог компонентов", "--type", "small-bug", "--apply", "--json"],
                 capture_output=True, env=environment, check=True,
             )
             payload = json.loads(result.stdout.decode("utf-8"))

@@ -17,8 +17,8 @@ from .memory import acknowledge_result, attest_new_product_mvp_approval, claim_s
 from .task_specs import approve_planned_task, approval_preview, archive_task, attest_chat_approval, attest_root_delegation, revoke_root_delegation, attest_root_approval, delegation_preview, create_task, implementation_readiness, new_product_mvp_preview, require_new_product_client, validate_task
 from .harness import close_retrospective, flush_guard_traces, health_report, record_checkpoint, resume_snapshot, retrospective_input
 from .maintenance import apply_candidate, candidate_digest, inspect_operation, preview_candidate, parse_candidate, _safe_path
-from .socrates import diagnose
-from .entrypoints import archive_completed_task, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
+from .socrates import coordinate_pending, delivery_control, delivery_phase, diagnose
+from .entrypoints import archive_completed_task, follow_observations, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
 from .memory import guard_retry_abandon, socrates_write_scope, transfer_socrates_chat
 from .socrates import record_guard_failure, record_guard_retry_success, record_harness_signal, resolve_guard, transition_step
@@ -29,7 +29,8 @@ from .release_journal import project_journal, release_notes
 from .codex_project import codex_project_preview, codex_project_status, install_codex_project
 
 
-def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False) -> None:
+def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False,
+         installed_dispatch: bool = False) -> None:
     # Локальный launcher задаёт scope до разбора аргументов; обычный global CLI не меняется.
     if project_runtime is not None:
         import os
@@ -45,6 +46,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         epilog="Start with 'project status <project> --json' and 'work <project> --json'. Use '<command> --help' for options; previews do not apply changes.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    publish_parser = sub.add_parser("publish", help="Explicitly dispatch and verify official Fabric Publish (installed only)")
+    publish_parser.add_argument("--reconcile-only", action="store_true",
+                                help="Observe existing Publish evidence without dispatch")
+    publish_parser.add_argument("--prior-outcome", type=Path,
+                                help="Retain unresolved output as a no-send fence; never adopt it as a receipt")
     detect = sub.add_parser("detect", help="Detect host environment without executing project commands")
     detect.add_argument("--json", action="store_true")
     detect_client_command = sub.add_parser("detect-client", help="Detect a repository-local agent client")
@@ -83,6 +89,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     observe.add_argument("task_ids", nargs="+", help="Exact task IDs")
     observe.add_argument("--home", type=Path, default=default_fabric_home())
     observe.add_argument("--json", action="store_true")
+    observe.add_argument("--follow", action="store_true", help="Stream changed durable snapshots within a finite budget")
+    observe.add_argument("--polls", type=int, default=12)
+    observe.add_argument("--seconds", type=float, default=30)
     recover = sub.add_parser("recover-unicode-package", help="Preview or migrate one legacy Unicode task package into a safe ASCII Socrates lifecycle")
     recover.add_argument("target", type=Path)
     recover.add_argument("source", help="Exact existing directory name below docs/specs/active")
@@ -150,6 +159,16 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_claim.add_argument("--client", choices=("codex", "copilot", "claude"))
     socrates_claim.add_argument("--home", type=Path, default=default_fabric_home())
     socrates_claim.add_argument("--json", action="store_true")
+    phase = socrates_sub.add_parser("phase", help="Drive or inspect one scoped Socrates delivery phase")
+    phase.add_argument("target", type=Path)
+    phase.add_argument("operation", choices=("enroll", "authority-preview", "authority-attest", "authority-revoke",
+                                             "report", "coordinate"))
+    phase.add_argument("--session", required=True)
+    phase.add_argument("--thread-id", required=True)
+    phase.add_argument("--client", required=True, choices=("codex", "copilot", "claude"))
+    phase.add_argument("--data", default="{}", help="Phase, enrollment or decision JSON")
+    phase.add_argument("--home", type=Path, default=default_fabric_home())
+    phase.add_argument("--json", action="store_true")
     handoff = socrates_sub.add_parser("transfer", help="Preview or confirm transfer to a fresh Socrates chat")
     handoff.add_argument("target", type=Path)
     handoff.add_argument("--session", required=True)
@@ -169,6 +188,8 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         delegation.add_argument("--session", required=True)
         delegation.add_argument("--thread-id", required=True)
         delegation.add_argument(argument, required=True)
+        if command == "dispatch-request":
+            delegation.add_argument("--delivery-attempt", help="Required reservation for enrolled dev/review handoffs")
         delegation.add_argument("--home", type=Path, default=default_fabric_home())
         delegation.add_argument("--json", action="store_true")
     socrates_mvp = socrates_sub.add_parser("approve-mvp", help="Preview or attest an explicit MVP owner decision before New Product planning")
@@ -414,10 +435,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_install_mode.add_argument("--apply", action="store_true")
     project_install.add_argument("--expected-preview-sha256")
     project_install.add_argument("--json", action="store_true")
-    project_update = project_sub.add_parser("update", help="Preview or update a project-only runtime from trusted source")
+    project_update = project_sub.add_parser("update", help="Preview or update from official stable or explicit trusted source")
     project_update.add_argument("target")
-    project_update.add_argument("--source", required=True)
-    update_mode = project_update.add_mutually_exclusive_group(required=True)
+    project_update.add_argument("--source")
+    update_mode = project_update.add_mutually_exclusive_group()
     update_mode.add_argument("--preview", action="store_true")
     update_mode.add_argument("--apply", action="store_true")
     project_update.add_argument("--expected-preview-sha256")
@@ -433,7 +454,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_update_many.add_argument("--json", action="store_true")
     project_recover = project_sub.add_parser("recover", help="Preview or recover a pending project-only update")
     project_recover.add_argument("target")
-    project_recover.add_argument("--source", required=True)
+    project_recover.add_argument("--source")
     recovery_mode = project_recover.add_mutually_exclusive_group(required=True)
     recovery_mode.add_argument("--preview", action="store_true")
     recovery_mode.add_argument("--repair", action="store_true")
@@ -563,7 +584,21 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             restrict_runtime_command(args, project_runtime)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-    if args.command == "detect":
+    if args.command == "publish":
+        from .official_publish import installed_runtime, publish
+        try:
+            if project_bootstrap or (not installed_dispatch and project_runtime is None):
+                raise ValueError("Publish requires the verified installed dispatcher or official pinned project launcher")
+            runtime = installed_runtime(__file__)
+            result = publish(Path.cwd(), project_runtime, runtime, reconcile_only=args.reconcile_only,
+                             prior_outcome=args.prior_outcome,
+                             emit=lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result["status"] not in ("published", "pre-existing"):
+            raise SystemExit(1)
+    elif args.command == "detect":
         environment = detect_environment().as_dict()
         print(json.dumps(environment) if args.json else environment)
     elif args.command == "detect-client":
@@ -575,7 +610,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         print(json.dumps(result) if args.json else result)
     elif args.command == "work":
         require_bound_project(args.target, args.home)
-        result = work_router(args.target, args.selector)
+        try:
+            result = work_router(args.target, args.selector)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "launch":
         try:
@@ -598,13 +636,23 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         binding = require_bound_project(args.target, args.home)
         if args.client is not None and args.client not in binding["clients"]:
             parser.error(f"Client is not bound to this project: {args.client}")
-        picker = restore_picker(args.target, args.task_id)
+        try:
+            picker = restore_picker(args.target, args.task_id)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         result = restore_task(args.target, picker["task_id"]) if picker["route"] == "restore" else picker
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "observe":
         require_bound_project(args.target, args.home)
-        result = observe_tasks(args.target, args.task_ids)
-        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+        if args.follow:
+            try:
+                for event in follow_observations(args.target, args.task_ids, polls=args.polls, seconds=args.seconds):
+                    print(json.dumps(event, ensure_ascii=False) if args.json else event, flush=True)
+            except ValueError as error:
+                parser.error(str(error))
+        else:
+            result = observe_tasks(args.target, args.task_ids)
+            print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "recover-unicode-package":
         require_bound_project(args.target, args.home)
         result = recover_unicode_package(args.target, args.source, args.id, apply=args.apply)
@@ -664,6 +712,19 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = claim_socrates_chat(args.target.resolve(), args.session, args.thread_id, client=client)
         flush_guard_traces(args.target)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "socrates" and args.socrates_command == "phase":
+        try:
+            key = (args.target, args.session, args.client, args.thread_id)
+            data = json.loads(args.data)
+            if args.operation in {"enroll", "authority-preview", "authority-attest", "authority-revoke"}:
+                result = delivery_control(*key, args.operation, data, args.home)
+            elif args.operation == "coordinate":
+                result = coordinate_pending(*key, data, args.home)
+            else:
+                result = delivery_phase(*key, args.operation, data, args.home)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, RecursionError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "transfer":
         binding = require_bound_project(args.target, args.home)
         if len(binding["clients"]) != 2 or args.to_client not in binding["clients"]:
@@ -696,7 +757,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             result = {"submitted": submit_request(project, request, thread_id=args.thread_id)}
         elif args.socrates_command == "dispatch-request":
             result = {"dispatched": mark_request_dispatched(
-                project, args.key, session_id=args.session, thread_id=args.thread_id,
+                project, args.key, session_id=args.session, thread_id=args.thread_id, delivery_attempt=args.delivery_attempt,
             )}
         else:
             result = {"acknowledged": acknowledge_result(
@@ -1031,15 +1092,32 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         if result.get("status") in {"blocked", "failed", "declined"}:
             raise SystemExit(1)
     elif args.command == "project" and args.project_command in {"update", "recover"}:
-        if not project_bootstrap:
+        official = args.source is None
+        if not official and not project_bootstrap:
             parser.error("Project update and recovery require python -I -S -B scripts/run-fabric.py from trusted source")
+        if official and (project_bootstrap or not installed_dispatch):
+            parser.error("Official update and recovery require a trusted installed launcher outside the target")
+        if args.project_command == "update" and not args.apply and not args.preview:
+            if not official:
+                parser.error("Explicit --source requires --preview or --apply")
+            args.preview = True
         applying = not args.preview
         if applying and (not args.expected_preview_sha256 or not args.offline_confirmed):
             parser.error("Apply or recovery requires --expected-preview-sha256 and --offline-confirmed")
         if args.preview and (args.expected_preview_sha256 is not None or args.offline_confirmed):
             parser.error("Preview does not accept an apply digest or offline confirmation")
         try:
-            if args.project_command == "update":
+            if official:
+                import zipfile
+                from .official_publish import installed_runtime
+                from .official_stage import official_update
+                try:
+                    result = official_update(args.target, command=args.project_command, preview=args.preview,
+                                             repair=getattr(args, "repair", False), digest=args.expected_preview_sha256,
+                                             offline=args.offline_confirmed, runtime_root=installed_runtime(__file__))
+                except zipfile.BadZipFile as error:
+                    raise ValueError("Invalid official source ZIP") from error
+            elif args.project_command == "update":
                 result = (update_project_only(args.target, args.source, expected_preview_sha256=args.expected_preview_sha256,
                                               offline_confirmed=args.offline_confirmed) if applying else
                           project_only_update_preview(args.target, args.source))
