@@ -223,6 +223,13 @@ Apply never reselects latest. It uses the exact preview receipt; recovery uses
 the receipt bound to the interrupted journal and a new recovery preview digest.
 Retain the cache receipts through update and recovery. A missing stage may be
 refetched only from the same release and asset IDs with identical verified bytes.
+On Windows, the root of this reproducible cache may be lost after an interruption;
+no power-loss durability is claimed for its creation in the user profile. If a
+preview receipt is missing before apply, run and review a new preview. If a project
+update journal or cleanup marker exists, recovery can refetch the exact recorded
+release and assets, verify their identity and bytes again, and reconstruct the
+original stage; it never selects a newer release as a substitute. The journal and
+installation checks remain authoritative, and conflicts stop recovery.
 Keep a real maintenance window covering the target, affected Git worktrees, chats,
 automation and other consumers throughout apply and any recovery. `--offline-confirmed`
 attests that these consumers are stopped and cannot restart during the operation;

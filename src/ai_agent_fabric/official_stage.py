@@ -295,7 +295,11 @@ def official_update(target, *, command, preview, repair, digest, offline, runtim
     else:
         protected.append(runtime_root.parent.parent)
     protected.append(runtime_root)
-    recovery_receipt = transaction.official_recovery_receipt(project) if command == "recover" and external_checkout else None
+    if command == "recover":
+        # Preserve the controlled diagnostic for local-source journals.
+        transaction.official_recovery_receipt(project)
+    recovery_selection = transaction.official_recovery_selection(project) if command == "recover" else None
+    recovery_receipt = recovery_selection[0] if recovery_selection else None
     require_anchored_cache()
     # Use a configured reader: GitHub asset API octet-stream downloads can require authentication.
     if api is None:
@@ -307,14 +311,19 @@ def official_update(target, *, command, preview, repair, digest, offline, runtim
         with root.locked(), root.child("receipts", create=True) as receipts, ExitStack() as staging:
             if command == "recover":
                 receipt_key = transaction.official_recovery_receipt(project)
-                if external_checkout:
-                    require(receipt_key == recovery_receipt, "Official recovery receipt changed during acquisition")
+                require(receipt_key == recovery_receipt, "Official recovery receipt changed during acquisition")
             else:
                 receipt_key = digest if not preview else None
             receipt = None
             if receipt_key is not None:
                 require(isinstance(receipt_key, str) and DIGEST.fullmatch(receipt_key), "Invalid official selection receipt")
-                receipt = decoded(receipts.read_record(f"{receipt_key}.json", MAX_ARCHIVE // 128))
+                name = f"{receipt_key}.json"
+                if command == "recover" and not receipts.exists(name):
+                    _, recovery_identity, recovery_source, _, _ = recovery_selection
+                    receipt = {"project": str(project), "preview_sha256": receipt_key,
+                               "identity": recovery_identity, "source": recovery_source}
+                else:
+                    receipt = decoded(receipts.read_record(name, MAX_ARCHIVE // 128))
                 require(receipt["project"] == str(project) and receipt["preview_sha256"] == receipt_key,
                         "Official receipt belongs to a different project or preview")
 
@@ -335,7 +344,10 @@ def official_update(target, *, command, preview, repair, digest, offline, runtim
                         "Official selection changed during preview")
             stage = staging.enter_context(_stage(root, project, identity, archive, receipt_key))
             if receipt is not None:
-                require(receipt["source"] == str(stage.source), "Official receipt stage changed")
+                require(receipt["source"] is None or receipt["source"] == str(stage.source), "Official receipt stage changed")
+            if recovery_selection is not None:
+                _, _, _, selection_path, selection_bytes = recovery_selection
+                require(selection_path.read_bytes() == selection_bytes, "Recovery selection changed during acquisition")
             kwargs = {"official_stage": stage}
             if command == "recover":
                 if preview:

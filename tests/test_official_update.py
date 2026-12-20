@@ -361,7 +361,8 @@ class OfficialTransactionFixtures(unittest.TestCase):
         with patch.object(project_update, "_run_forward", side_effect=OSError("simulated crash")):
             with self.assertRaisesRegex(OSError, "simulated crash"):
                 self.run_official(preview=False, digest=preview["preview_sha256"], offline=True, external_checkout=True)
-        shutil.rmtree(preview["source_root"])
+        # Simulate loss of the entire reproducible cache, including the receipt.
+        shutil.rmtree(self.cache / "private")
         self.rows.insert(0, self.row(40, "0.1.50", [31, 32]))
         before = self.snapshot()
         recovery = self.run_official(command="recover", external_checkout=True)
@@ -382,3 +383,11 @@ class OfficialTransactionFixtures(unittest.TestCase):
         result = self.run_official(command="recover", preview=False, repair=True, offline=True,
                                    digest=recovery["preview_sha256"], external_checkout=True)
         self.assertEqual(result["status"], "repaired")
+
+    def test_external_recovery_rejects_local_source_journal_with_guidance(self):
+        journal = self.target / project_update.UPDATE_JOURNAL
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_text('{"plan":{}}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "original trusted --source"):
+            self.run_official(command="recover", external_checkout=True)
+        self.api.request.assert_not_called()
