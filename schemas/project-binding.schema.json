@@ -5,11 +5,21 @@
   "required": ["schema_version", "fabric_release", "client", "profile", "project_overlay", "enabled_packs"],
   "additionalProperties": false,
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {"enum": [1, 2]},
     "fabric_release": {"type": "string", "minLength": 1},
     "client": {"enum": ["codex", "copilot", "claude"]},
+    "clients": {"enum": [["codex", "copilot"], ["copilot", "codex"]]},
     "profile": {"type": "string", "minLength": 1},
     "project_overlay": {"type": "string", "minLength": 1},
     "enabled_packs": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
-  }
+  },
+  "if": {"properties": {"schema_version": {"const": 2}}},
+  "then": {
+    "required": ["clients"],
+    "oneOf": [
+      {"properties": {"client": {"const": "codex"}, "clients": {"const": ["codex", "copilot"]}}},
+      {"properties": {"client": {"const": "copilot"}, "clients": {"const": ["copilot", "codex"]}}}
+    ]
+  },
+  "else": {"not": {"required": ["clients"]}}
 }

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import codex_project, project_install, project_update
+from ai_agent_fabric import codex_project, distribution, project_install, project_update
 import test_project_update_phases as phases
 
 
@@ -151,7 +151,7 @@ class AdapterReceiptPreservationTest(unittest.TestCase):
             self.assertEqual(result["status"], "repaired")
             self.assertFalse((project / project_update.UPDATE_JOURNAL).exists())
             self.assertFalse((project / project_update.UPDATE_CLEAN).exists())
-            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.37")
+            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], distribution._source_version(phases.SOURCE))
             for name, content in files_before.items():
                 self.assertEqual((project / name).read_bytes(), content, name)
             current = existing_table_rows(database, {name: columns for name, (columns, _) in memory_before.items()})

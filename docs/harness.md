@@ -43,12 +43,21 @@ user corrects behaviour or the system observes a relevant failure:
 - `repeated-failure`
 - `security-concern`
 - `friction`
+- `repeated-deterministic-work`
+- `duplicate-script`
+- `redundant-validation`
 
 Each signal contains only its category, optional task identifier, optional
 project-relative artifact reference, and generated timestamp. It must not copy raw
 chat text, user frustration, commands, credentials, or tokens. A signal is a prompt to
 investigate, not proof of a failure. Evidence belongs in the relevant local task package
 or other declared project artifact.
+
+For the last three categories, Socrates should reference local evidence, such
+as a batch summary or a task artifact describing duplicated work. Harness
+asks the retrospective to check the existing tool catalog, propose a bounded
+tool or focused rerun, and report only observed savings. Recording a signal
+does not run tools, alter policy, or bypass human review.
 
 ## Retrospective protocol
 

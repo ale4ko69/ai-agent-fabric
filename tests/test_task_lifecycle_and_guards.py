@@ -1688,7 +1688,13 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
             )
 
         self._assert_observe_continuation("example-task", "completed")
-        archived = archive_completed_task(self.project, "example-task", "delivery-complete")
+        with self.assertRaisesRegex(PermissionError, "current Socrates chat"):
+            archive_completed_task(self.project, "example-task", "delivery-complete", thread_id="old-chat")
+        self.assertTrue(evidence_root.is_dir())
+        self.assertFalse((self.project / "docs/specs/archived/example-task").exists())
+        archived = archive_completed_task(
+            self.project, "example-task", "delivery-complete", thread_id="socrates-example-task",
+        )
         self._assert_observe_continuation("example-task", "archived")
 
         # A duplicate package is ambiguous even if the memory record is complete.

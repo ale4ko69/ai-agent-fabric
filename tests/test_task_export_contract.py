@@ -26,7 +26,7 @@ class TaskExportContractTests(unittest.TestCase):
             migrate_connection(db)
             db.commit()
             db.row_factory = None
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 16)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 17)
             self.assertEqual(collect(db, {'one':'specs/active/one'})['lifecycle'][0]['next_action'], 'review')
         finally:
             db.close()
@@ -34,7 +34,7 @@ class TaskExportContractTests(unittest.TestCase):
     def fixture(self):
         db = sqlite3.connect(':memory:')
         db.executescript(SCHEMA)
-        db.execute('PRAGMA user_version=16')
+        db.execute('PRAGMA user_version=17')
         db.execute("INSERT INTO sessions(id,title) VALUES ('one','Fixture')")
         db.execute("INSERT INTO task_lifecycles(session_id,task_package,status,next_action) VALUES ('one','specs/active/one','active','review')")
         db.execute("INSERT INTO guard_failures(idempotency_key,session_id,incident_id,taxonomy,guard,evidence_artifact,policy,status) VALUES ('one','one','a','a','a','private','block','open')")

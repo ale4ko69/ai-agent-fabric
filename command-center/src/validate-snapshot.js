@@ -4,10 +4,17 @@ const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const string = x => typeof x === 'string';
 const optional = x => x === null || string(x);
 const array = (x, test) => Array.isArray(x) && x.every(test);
+const adapterNames = new Map([['codex', 'Codex'], ['copilot', 'GitHub Copilot'], ['claude', 'Claude Code']]);
+
+export function taskAdapter(lifecycle, taskId) {
+  if (lifecycle?.status !== 'available') return null;
+  return adapterNames.get(lifecycle.data.find(record => record.task_id === taskId)?.adapter) ?? null;
+}
+
 const validData = {
   project: x => object(x) && string(x.name) && x.binding_status === 'bound' && string(x.client) && string(x.release) && typeof x.update_available === 'boolean',
   tasks: x => array(x, v => object(v) && string(v.id) && string(v.title) && string(v.work_class)),
-  lifecycle: x => array(x, v => object(v) && string(v.task_id) && optional(v.status) && optional(v.next_action) && optional(v.recorded_at)),
+  lifecycle: x => array(x, v => object(v) && string(v.task_id) && optional(v.status) && optional(v.next_action) && optional(v.recorded_at) && (v.adapter == null || adapterNames.has(v.adapter))),
   guards: x => array(x, v => object(v) && string(v.task_id) && ['failure', 'outcome', 'resolution'].includes(v.kind) && optional(v.status) && optional(v.recorded_at)),
   roles: x => array(x, v => object(v) && string(v.id) && string(v.persona) && string(v.purpose) && string(v.activation) && array(v.capabilities, string)),
   health: x => object(x) && ['current', 'migration-required', 'missing'].includes(x.memory_schema) && typeof x.release_present === 'boolean',

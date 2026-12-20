@@ -245,6 +245,15 @@ class MaintenancePreviewTests(unittest.TestCase):
         }), encoding="utf-8")
         self.assertNotIn("maintenance_context", retrospective_input(self.root))
 
+    def test_harness_tool_first_signal_preserves_evidence_and_requires_review(self):
+        from ai_agent_fabric.harness import _record_signal, retrospective_input
+        artifact = "docs/specs/active/example/evidence/validation.json"
+        _record_signal(self.root, "redundant-validation", artifact=artifact)
+        report = retrospective_input(self.root)
+        self.assertEqual(report["signals"][0]["artifact"], artifact)
+        self.assertIn("observed savings", report["instructions"]["tool_first"])
+        self.assertIn("human", report["instructions"]["write_policy"])
+
     def test_actual_approved_task_lifecycle_and_stale_scope(self):
         target = self.config / "harness" / "retrospective.json"
         target.parent.mkdir()

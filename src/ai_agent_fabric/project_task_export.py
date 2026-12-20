@@ -58,7 +58,7 @@ def export_project(root: Path, home: Path | None = None) -> dict:
                     collected = collect(connection, packages)
             finally:
                 _close(memory)
-            payload = {'schema_version': 1, 'binding_id': binding, **collected}
+            payload = {'schema_version': 2, 'binding_id': binding, **collected}
             encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             if len(encoded) > MAX_BYTES:
                 raise ValueError('export size invalid')

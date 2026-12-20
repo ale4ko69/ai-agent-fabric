@@ -97,6 +97,30 @@ digest, project-relative `files`, `directories`, possible SQLite
 and writes project-owned state under `.agent-fabric`. It publishes any planned
 exclusions in local Git metadata after the final receipt and ownership checks. See [project-only Git policy](global-distribution.md#project-only-git-policy).
 
+Use `--client copilot` for a Copilot-only project runtime. To bind both clients on
+a fresh install, use `--client codex --also-client copilot` (or the reverse)
+on both preview and apply. The first client remains the installation's primary
+client. A dual binding uses schema version 2 with the primary client first in
+`clients`. Both clients use the same pinned release, task packages, SQLite database,
+and project overlay. Installation prepares TOML and Markdown definitions inside the
+release. Use the pinned launcher to preview and enable the Copilot adapter on a
+Copilot-only, dual, or previously Codex-only project:
+
+```bash
+ai-agent-fabric project copilot-install <target> --preview --json
+ai-agent-fabric project copilot-install <target> --apply --expected-preview-sha256 <preview_sha256> --json
+```
+
+The adapter copies the pinned Markdown definitions to `.github/agents`, adds
+Copilot to an existing Codex binding without touching SQLite, and refuses to
+overwrite a project-owned agent of the same name. File installation is not
+proof that a running Copilot session discovered the files. A runtime update
+replaces managed Codex and Copilot definitions with the target release versions.
+If a managed definition was edited locally, the update stops and lists the
+affected paths and their pinned originals. Back up any local changes you want to
+keep outside the managed agents directory, restore the pinned originals, then
+review a fresh update preview.
+
 After installation, explicitly use:
 
 ```bash
@@ -110,6 +134,54 @@ Existing local workflow CLI operations remain available. Dormant project persona
 profiles are prepared in the release; no Desktop plugin or automatic Socrates handoff
 is supplied.
 `client_activation` is `none`. There is no project-only uninstall command.
+
+`project context <target> --client <client>` and `project agent-context <target>
+--client <client> --role <role>` select a bound client. `restore <target> <task-id>
+--client <client> --json` reads the same durable task snapshot from either client;
+it does not claim or transfer the task. Adapter installation and task transfer
+are separate operations, not effects of `restore`.
+
+On a dual binding, initial `socrates claim` requires `--client codex` or
+`--client copilot` and the real ID of that client's visible Socrates session.
+To move an unfinished task, stop the old session's work, reconcile in-flight
+actions, and open a fresh destination session. Preview the exact handoff:
+
+```bash
+ai-agent-fabric socrates transfer <target> --session <task-id> --from-thread-id <old-id> --to-client copilot --to-thread-id <new-id> --json
+```
+
+Repeat with `--apply` in an interactive terminal and type the shown confirmation.
+Fabric records the previous and new sessions without changing the current step or
+its approvals. It rejects a stale preview and does not reuse a former owner's
+chat ID for that task. This is operator-attested: Fabric does not stop a running
+client, authenticate chat IDs against either vendor, or revoke OS-level file access.
+New Product transfer is not supported.
+
+### Launch a client
+
+From the bound project root, run `ai-agent-fabric launch copilot` or
+`ai-agent-fabric launch codex`. The pinned launcher also accepts `launch <client>`
+and uses its own project regardless of the current directory. For a project-only
+installation, the selected client must have its project adapter installed.
+The command opens the local CLI in the project directory; it does not install an
+adapter, change the binding, create a task, or claim or transfer an existing task.
+`launch cloud` is reserved and reports that no provider is configured.
+See `ai-agent-fabric launch --help`.
+
+### Discovering tools from either client
+
+Use the same pinned launcher from Codex or Copilot:
+
+```bash
+ai-agent-fabric project tools <target> --json
+ai-agent-fabric project command-preview <target> <name> --json
+```
+
+The versioned catalog separates Fabric tool contracts from project commands
+declared in the existing project profile. The catalog lists names and command
+families; use `command-preview` to resolve one declaration on the current host.
+Neither command executes project code, grants permissions, or changes task state.
+In JSON mode a resolution failure returns exit code `1` and `error.code`.
 
 ### Project-only update and recovery
 

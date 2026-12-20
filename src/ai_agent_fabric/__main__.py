@@ -8,6 +8,7 @@ import sqlite3
 import sys
 
 from .clients import detect_client
+from .client_launch import LAUNCH_CLIENTS, launch_client
 from .capabilities import load_capabilities, unmet_requirements
 from .bootstrap import bash_install_plan, install_bash
 from .installer import load_project_profile, resolve_project_command
@@ -19,7 +20,7 @@ from .maintenance import apply_candidate, candidate_digest, inspect_operation, p
 from .socrates import diagnose
 from .entrypoints import archive_completed_task, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
-from .memory import guard_retry_abandon
+from .memory import guard_retry_abandon, socrates_write_scope, transfer_socrates_chat
 from .socrates import record_guard_failure, record_guard_retry_success, record_harness_signal, resolve_guard, transition_step
 from .project_install import install_project, project_install_preview, restrict_runtime_command
 from .project_update import project_update_preview as project_only_update_preview, project_recovery_preview, update_project_only, repair_project_only, rollback_project_only
@@ -57,6 +58,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     work.add_argument("selector", nargs="?")
     work.add_argument("--home", type=Path, default=default_fabric_home())
     work.add_argument("--json", action="store_true")
+    launch = sub.add_parser(
+        "launch", help="Open a client for the current Fabric project",
+        description="Open a bound client without changing the binding or task state. Cloud is reserved for a future provider.",
+    )
+    launch.add_argument("client", choices=LAUNCH_CLIENTS)
     start = sub.add_parser("start", help="Preview or explicitly create one task package and request a separate Socrates chat", description="Requires a bound project. Without --apply, inspect the proposed package; --apply creates it and requests a separate Socrates chat.", epilog="Example: ai-agent-fabric start /path/to/project --title 'Fix error' --type small-bug --json. Next: review and use --apply, then claim the task in its Socrates chat.")
     start.add_argument("target", type=Path)
     start.add_argument("--title", required=True)
@@ -69,6 +75,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     restore = sub.add_parser("restore", help="Resume one bound task's Socrates lifecycle without running project commands", description="Without a selector, list active tasks. With one, restore durable task context; no project command is executed.", epilog="Example: ai-agent-fabric restore /path/to/project my-task --json. Next: reopen the returned Socrates chat and continue its durable step.")
     restore.add_argument("target", type=Path)
     restore.add_argument("task_id", nargs="?", help="Task id, exact title, or one-based number from the restore task list")
+    restore.add_argument("--client", help="Verify that the client reading the task is bound to this project")
     restore.add_argument("--home", type=Path, default=default_fabric_home())
     restore.add_argument("--json", action="store_true")
     observe = sub.add_parser("observe", help="Read independent durable snapshots for explicit task IDs; does not monitor chats")
@@ -117,6 +124,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     guard_failure = guard_sub.add_parser("failure", help="Record one Guard failure and its declared policy outcome", description="Requires a claimed task, a concrete failure and an existing project-local evidence artifact. Records the pinned Guard outcome; it never retries the action.", epilog="Example: ai-agent-fabric guards failure /path/to/project --session my-task --idempotency-key failure-1 --incident-id incident-1 --guard command --artifact docs/specs/active/my-task/evidence/failure.md --json. Next: follow the returned retry, block or escalation.")
     guard_failure.add_argument("target", type=Path)
     guard_failure.add_argument("--session", required=True)
+    guard_failure.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     guard_failure.add_argument("--idempotency-key", required=True)
     guard_failure.add_argument("--incident-id", required=True, help="Stable id for one retry lineage")
     guard_failure.add_argument("--guard", required=True)
@@ -128,6 +136,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_step = socrates_sub.add_parser("step", help="Advance one declared checklist step")
     socrates_step.add_argument("target", type=Path)
     socrates_step.add_argument("--session", required=True)
+    socrates_step.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     socrates_step.add_argument("--step", required=True)
     socrates_step.add_argument("--status", required=True, choices=("in-progress", "done", "skipped"))
     socrates_step.add_argument("--closure-artifact", help="Existing project-relative evidence required for done or skipped")
@@ -138,8 +147,18 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_claim.add_argument("target", type=Path)
     socrates_claim.add_argument("--session", required=True)
     socrates_claim.add_argument("--thread-id", required=True)
+    socrates_claim.add_argument("--client", choices=("codex", "copilot", "claude"))
     socrates_claim.add_argument("--home", type=Path, default=default_fabric_home())
     socrates_claim.add_argument("--json", action="store_true")
+    handoff = socrates_sub.add_parser("transfer", help="Preview or confirm transfer to a fresh Socrates chat")
+    handoff.add_argument("target", type=Path)
+    handoff.add_argument("--session", required=True)
+    handoff.add_argument("--from-thread-id", required=True)
+    handoff.add_argument("--to-thread-id", required=True)
+    handoff.add_argument("--to-client", required=True, choices=("codex", "copilot"))
+    handoff.add_argument("--apply", action="store_true", help="Require owner confirmation in an interactive terminal")
+    handoff.add_argument("--home", type=Path, default=default_fabric_home())
+    handoff.add_argument("--json", action="store_true")
     for command, help_text, argument in (
         ("submit-request", "Queue a typed delegation request", "--request"),
         ("dispatch-request", "Mark a queued delegation as dispatched", "--key"),
@@ -170,6 +189,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_resolve_guard = socrates_sub.add_parser("resolve-guard", help="Record owner direction resolving one blocked or escalated Guard")
     socrates_resolve_guard.add_argument("target", type=Path)
     socrates_resolve_guard.add_argument("--session", required=True)
+    socrates_resolve_guard.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     socrates_resolve_guard.add_argument("--failure-key", required=True)
     socrates_resolve_guard.add_argument("--artifact", required=True, help="Existing project-relative evidence for the resolved cause")
     socrates_resolve_guard.add_argument("--owner-direction", required=True, help="Auditable, non-secret owner direction")
@@ -190,13 +210,17 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     socrates_archive = socrates_sub.add_parser("archive", help="Move one completed task package to the recoverable archive")
     socrates_archive.add_argument("target", type=Path)
     socrates_archive.add_argument("--session", required=True)
+    socrates_archive.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     socrates_archive.add_argument("--reason", required=True)
     socrates_archive.add_argument("--home", type=Path, default=default_fabric_home())
     socrates_archive.add_argument("--json", action="store_true")
+    from .harness import RETROSPECTIVE_SIGNAL_CATEGORIES
+
     socrates_signal = socrates_sub.add_parser("signal", help="Record one Socrates-owned Harness signal")
     socrates_signal.add_argument("target", type=Path)
-    socrates_signal.add_argument("--category", required=True, choices=("user-correction", "agent-drift", "missed-instruction", "scope-violation", "memory-gap", "repeated-failure", "security-concern", "friction"))
+    socrates_signal.add_argument("--category", required=True, choices=sorted(RETROSPECTIVE_SIGNAL_CATEGORIES))
     socrates_signal.add_argument("--task-id")
+    socrates_signal.add_argument("--thread-id", help="Current Socrates chat ID for a task-local signal")
     socrates_signal.add_argument("--artifact", help="Optional safe project-relative evidence artifact reference")
     socrates_signal.add_argument("--home", type=Path, default=default_fabric_home())
     socrates_signal.add_argument("--json", action="store_true")
@@ -272,6 +296,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     harness_checkpoint.add_argument("--gate", required=True)
     harness_checkpoint.add_argument("--evidence", required=True, help="JSON list of evidence names, never secret values")
     harness_checkpoint.add_argument("--session", required=True, help="Task-local Socrates session that owns this gate")
+    harness_checkpoint.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     harness_checkpoint.add_argument("--failure-id", help="Stable idempotency key required if the checkpoint fails")
     harness_checkpoint.add_argument("--failure-artifact", help="Existing evidence artifact required if the checkpoint fails")
     harness_checkpoint.add_argument("--home", type=Path, default=default_fabric_home())
@@ -300,6 +325,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     harness_digest.add_argument("--home", type=Path, default=default_fabric_home())
     harness_digest.add_argument("--json", action="store_true")
     harness_apply = harness_sub.add_parser("maintenance-apply", help="Apply one approved maintenance text edit after conflict checks", description="Requires a bound project, enabled policy, current approved task and a candidate digest in its approved specification. Applies one existing project-local text file after a preimage check; executes no commands or delivery. Concurrent-write checks are not atomic compare-and-swap.", epilog="Preview the candidate first. On conflict, preserve the target and agree on a resolution.")
+    harness_apply.add_argument("--thread-id", help="Current Socrates chat ID; required on a dual binding")
     harness_apply.add_argument("target", type=Path)
     harness_apply.add_argument("--task-id", required=True)
     harness_apply.add_argument("--candidate", type=Path, required=True)
@@ -381,7 +407,8 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_install = project_sub.add_parser("install", help="Install an isolated project runtime without client activation")
     project_install.add_argument("target")
     project_install.add_argument("--source", required=True)
-    project_install.add_argument("--client", required=True, choices=("codex",))
+    project_install.add_argument("--client", required=True, choices=("codex", "copilot"))
+    project_install.add_argument("--also-client", choices=("codex", "copilot"))
     project_install_mode = project_install.add_mutually_exclusive_group(required=True)
     project_install_mode.add_argument("--preview", action="store_true")
     project_install_mode.add_argument("--apply", action="store_true")
@@ -462,17 +489,26 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_codex_status = project_sub.add_parser("codex-status", help="Observe owned local Codex links without claiming app discovery")
     project_codex_status.add_argument("target")
     project_codex_status.add_argument("--json", action="store_true")
+    project_copilot_install = project_sub.add_parser("copilot-install", help="Preview or install project-local Copilot agents and bind Copilot")
+    project_copilot_install.add_argument("target", type=Path)
+    copilot_install_mode = project_copilot_install.add_mutually_exclusive_group(required=True)
+    copilot_install_mode.add_argument("--preview", action="store_true")
+    copilot_install_mode.add_argument("--apply", action="store_true")
+    project_copilot_install.add_argument("--expected-preview-sha256")
+    project_copilot_install.add_argument("--json", action="store_true")
     project_status_command = project_sub.add_parser("status", help="Inspect Fabric state in a project without writing")
     project_status_command.add_argument("target", type=Path)
     project_status_command.add_argument("--home", type=Path, default=default_fabric_home())
     project_status_command.add_argument("--json", action="store_true")
     project_context_command = project_sub.add_parser("context", help="Show read-only pinned release and project-contract paths for a bound project")
     project_context_command.add_argument("target", type=Path)
+    project_context_command.add_argument("--client", help="Select a client already bound to the project")
     project_context_command.add_argument("--home", type=Path, default=default_fabric_home())
     project_context_command.add_argument("--json", action="store_true")
     agent_context_command = project_sub.add_parser("agent-context", help="Read common and one role's project overlay instructions")
     agent_context_command.add_argument("target", type=Path)
     agent_context_command.add_argument("--role", required=True)
+    agent_context_command.add_argument("--client", help="Select a client already bound to the project")
     agent_context_command.add_argument("--home", type=Path, default=default_fabric_home())
     agent_context_command.add_argument("--json", action="store_true")
     project_data_command = project_sub.add_parser("data", help="Read the versioned project data snapshot")
@@ -486,6 +522,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_center = project_sub.add_parser("command-center", help="Open the local read-only Command Center")
     project_center.add_argument("target", type=Path)
     project_center.add_argument("--home", type=Path, default=default_fabric_home())
+    project_tools_command = project_sub.add_parser("tools", help="List shared Fabric tools and declared project commands")
+    project_tools_command.add_argument("target", type=Path)
+    project_tools_command.add_argument("--home", type=Path, default=default_fabric_home())
+    project_tools_command.add_argument("--json", action="store_true")
     project_command_preview = project_sub.add_parser("command-preview", help="Resolve one declared project command after host capability checks")
     project_command_preview.add_argument("target", type=Path)
     project_command_preview.add_argument("name")
@@ -509,6 +549,15 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     project_init.add_argument("--preview", action="store_true")
     project_init.add_argument("--require-empty", action="store_true", help="Require an existing empty local folder before preview or binding")
     args = parser.parse_args()
+    if args.command == "launch":
+        args.target = project_runtime if project_runtime is not None else Path.cwd()
+
+    def task_writer_thread(*, task_local: bool = True) -> str | None:
+        binding = require_bound_project(args.target, args.home)
+        if task_local and len(binding["clients"]) > 1 and not args.thread_id:
+            parser.error("--thread-id is required for a task write in a multi-client project")
+        return args.thread_id
+
     if project_runtime is not None:
         try:
             restrict_runtime_command(args, project_runtime)
@@ -528,6 +577,15 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         require_bound_project(args.target, args.home)
         result = work_router(args.target, args.selector)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "launch":
+        try:
+            code = launch_client(args.target, args.client)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
+        if code:
+            raise SystemExit(128 - code if code < 0 else code)
     elif args.command == "start":
         require_bound_project(args.target, args.home)
         if args.new_product:
@@ -537,7 +595,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             result["created"] = start_task(args.target, args.title, args.work_class, args.id, new_product=args.new_product)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "restore":
-        require_bound_project(args.target, args.home)
+        binding = require_bound_project(args.target, args.home)
+        if args.client is not None and args.client not in binding["clients"]:
+            parser.error(f"Client is not bound to this project: {args.client}")
         picker = restore_picker(args.target, args.task_id)
         result = restore_task(args.target, picker["task_id"]) if picker["route"] == "restore" else picker
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
@@ -576,7 +636,6 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         snapshot = restore_memory(args.target.resolve(), args.session)
         print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else snapshot)
     elif args.command == "guards" and args.guard_command == "failure":
-        require_bound_project(args.target, args.home)
         result = record_guard_failure(
             args.target.resolve(),
             args.session,
@@ -585,34 +644,64 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             args.guard,
             args.artifact,
             args.home,
+            thread_id=task_writer_thread(),
         )
         flush_guard_traces(args.target)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "step":
-        require_bound_project(args.target, args.home)
-        result = transition_step(args.target.resolve(), args.session, args.step, args.status, args.closure_artifact, args.closure_reason)
+        result = transition_step(
+            args.target.resolve(), args.session, args.step, args.status,
+            args.closure_artifact, args.closure_reason, thread_id=task_writer_thread(),
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "claim":
-        require_bound_project(args.target, args.home)
-        result = claim_socrates_chat(args.target.resolve(), args.session, args.thread_id)
+        binding = require_bound_project(args.target, args.home)
+        if len(binding["clients"]) > 1 and args.client is None:
+            parser.error("--client is required for a claim in a multi-client project")
+        if args.client is not None and args.client not in binding["clients"]:
+            parser.error(f"Client is not bound to this project: {args.client}")
+        client = args.client if args.client is not None else ("copilot" if binding["client"] == "copilot" else None)
+        result = claim_socrates_chat(args.target.resolve(), args.session, args.thread_id, client=client)
         flush_guard_traces(args.target)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "socrates" and args.socrates_command == "transfer":
+        binding = require_bound_project(args.target, args.home)
+        if len(binding["clients"]) != 2 or args.to_client not in binding["clients"]:
+            parser.error("Socrates transfer requires a project bound to both Codex and Copilot")
+        transfer_args = (args.target.resolve(), args.session, args.from_thread_id, args.to_thread_id, args.to_client)
+        try:
+            result = transfer_socrates_chat(*transfer_args)
+            if args.apply:
+                if not sys.stdin.isatty() or not sys.stdout.isatty():
+                    parser.error("Socrates transfer --apply requires an interactive owner confirmation")
+                expected = f"transfer {args.session} {args.from_thread_id} {args.to_client} {args.to_thread_id}"
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                prompt = (
+                    "Only proceed after stopping the old chat's work and verifying the real destination session ID. "
+                    f"Type exactly `{expected}`: "
+                )
+                if input(prompt) != expected:
+                    parser.error("Socrates transfer was not confirmed")
+                result = transfer_socrates_chat(*transfer_args, expected=result)
+        except (OSError, ValueError, sqlite3.Error, EOFError) as error:
+            parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command in {"submit-request", "dispatch-request", "acknowledge-result"}:
         require_bound_project(args.target, args.home)
         project = args.target.resolve()
-        snapshot = restore_memory(project, args.session)
-        chat = snapshot["socrates_chat"] or {}
-        if chat.get("status") != "claimed" or chat.get("thread_id") != args.thread_id:
-            raise PermissionError("Delegation management requires this session's claimed Socrates chat")
         if args.socrates_command == "submit-request":
             request = json.loads(args.request)
             if not isinstance(request, dict) or request.get("session_id") != args.session:
                 raise ValueError("request does not belong to this Socrates session")
-            result = {"submitted": submit_request(project, request)}
+            result = {"submitted": submit_request(project, request, thread_id=args.thread_id)}
         elif args.socrates_command == "dispatch-request":
-            result = {"dispatched": mark_request_dispatched(project, args.key, session_id=args.session)}
+            result = {"dispatched": mark_request_dispatched(
+                project, args.key, session_id=args.session, thread_id=args.thread_id,
+            )}
         else:
-            result = {"acknowledged": acknowledge_result(project, args.key, session_id=args.session)}
+            result = {"acknowledged": acknowledge_result(
+                project, args.key, session_id=args.session, thread_id=args.thread_id,
+            )}
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "approve-mvp":
         require_bound_project(args.target, args.home)
@@ -631,8 +720,10 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = diagnose(args.target.resolve(), args.session)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "resolve-guard":
-        require_bound_project(args.target, args.home)
-        result = resolve_guard(args.target.resolve(), args.session, args.failure_key, args.artifact, args.owner_direction)
+        result = resolve_guard(
+            args.target.resolve(), args.session, args.failure_key, args.artifact,
+            args.owner_direction, thread_id=task_writer_thread(),
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "guard-retry-success":
         require_bound_project(args.target, args.home)
@@ -645,12 +736,13 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = guard_retry_abandon(args.target.resolve(), args.action, json.loads(args.request))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "archive":
-        require_bound_project(args.target, args.home)
-        result = archive_completed_task(args.target.resolve(), args.session, args.reason)
+        result = archive_completed_task(args.target.resolve(), args.session, args.reason, thread_id=task_writer_thread())
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "signal":
-        require_bound_project(args.target, args.home)
-        result = record_harness_signal(args.target, args.category, args.task_id, args.artifact)
+        result = record_harness_signal(
+            args.target, args.category, args.task_id, args.artifact,
+            thread_id=task_writer_thread(task_local=args.task_id is not None),
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "secret" and args.secret_command == "prompt":
         preview = secret_entry_preview(args.target, args.destination, args.label, args.home)
@@ -699,7 +791,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             result = {"approval_path": str(attest_root_approval(args.target, args.task_id, args.reviewed_kepler_sha256, args.grant_id, args.grant_sha256, args.root_chat_reference)), "agent_attested": True}
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "spec" and args.spec_command == "archive":
-        require_bound_project(args.target, args.home)
+        binding = require_bound_project(args.target, args.home)
+        if len(binding["clients"]) > 1:
+            parser.error("Use socrates archive with the current --thread-id in a multi-client project")
         print(archive_task(args.target, args.task_id, args.reason))
     elif args.command == "bootstrap" and args.bootstrap_target == "bash":
         if args.install:
@@ -712,7 +806,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         snapshot = resume_snapshot(args.target, args.task_id)
         print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else snapshot)
     elif args.command == "harness" and args.harness_command == "checkpoint":
-        require_bound_project(args.target, args.home)
+        thread_id = task_writer_thread()
         if bool(args.failure_id) != bool(args.failure_artifact):
             parser.error("--failure-id and --failure-artifact must be supplied together")
         try:
@@ -722,6 +816,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         result = record_checkpoint(
             args.target, args.gate, evidence, args.home,
             session_id=args.session, failure_id=args.failure_id, failure_artifact=args.failure_artifact,
+            thread_id=thread_id,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "harness" and args.harness_command == "health":
@@ -736,7 +831,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         report = retrospective_input(args.target)
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else report)
     elif args.command == "harness" and args.harness_command in {"maintenance-digest", "maintenance-preview", "maintenance-apply"}:
-        require_bound_project(args.target, args.home)
+        apply = args.harness_command == "maintenance-apply"
+        if apply:
+            thread_id = task_writer_thread()
+        else:
+            require_bound_project(args.target, args.home)
         root = args.target.resolve()
         candidate_path = args.candidate if args.candidate.is_absolute() else root / args.candidate
         try:
@@ -747,8 +846,11 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             candidate = parse_candidate(resolved.read_text(encoding="utf-8"))
             if args.harness_command == "maintenance-digest":
                 report = candidate_digest(candidate)
+            elif apply:
+                with socrates_write_scope(root, args.task_id, thread_id):
+                    report = apply_candidate(root, args.task_id, candidate)
             else:
-                report = (apply_candidate if args.harness_command == "maintenance-apply" else preview_candidate)(root, args.task_id, candidate)
+                report = preview_candidate(root, args.task_id, candidate)
         except (OSError, ValueError, PermissionError) as error:
             parser.error(str(error))
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else report)
@@ -974,8 +1076,9 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             parser.error("--expected-preview-sha256 is valid only with --apply")
         try:
             result = (
-                install_project(args.target, args.source, args.client, expected_preview_sha256=args.expected_preview_sha256)
-                if args.apply else project_install_preview(args.target, args.source, args.client)
+                install_project(args.target, args.source, args.client,
+                                expected_preview_sha256=args.expected_preview_sha256, also_client=args.also_client)
+                if args.apply else project_install_preview(args.target, args.source, args.client, also_client=args.also_client)
             )
         except (OSError, ValueError) as error:
             parser.error(str(error))
@@ -985,12 +1088,26 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         for path in paths:
             print(path)
     elif args.command == "project" and args.project_command == "context":
-        context = project_context(args.target, args.home)
+        try:
+            context = project_context(args.target, args.home, client=args.client)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         print(json.dumps(context, ensure_ascii=False, indent=2) if args.json else context)
+    elif args.command == "project" and args.project_command == "copilot-install":
+        from .copilot_project import copilot_project_preview, install_copilot_project
+
+        if args.apply != bool(args.expected_preview_sha256):
+            parser.error("Copilot adapter --apply requires a reviewed digest; --preview takes no digest")
+        try:
+            result = (install_copilot_project(args.target, expected_preview_sha256=args.expected_preview_sha256)
+                      if args.apply else copilot_project_preview(args.target))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "project" and args.project_command == "agent-context":
         from .agent_context import agent_context
         try:
-            context = agent_context(args.target, args.role, args.home)
+            context = agent_context(args.target, args.role, args.home, client=args.client)
         except (OSError, UnicodeError, ValueError) as error:
             parser.error(str(error))
         print(json.dumps(context, ensure_ascii=False, indent=2) if args.json else context)
@@ -1016,9 +1133,33 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
             serve(args.target, args.home)
         except (OSError, ValueError) as error:
             parser.exit(1, f"{error}\n")
+    elif args.command == "project" and args.project_command == "tools":
+        from .project_tools import project_tool_catalog
+
+        try:
+            catalog = project_tool_catalog(args.target, args.home)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Tool catalog unavailable: {error}\n")
+        print(json.dumps(catalog, ensure_ascii=False, indent=2) if args.json else catalog)
     elif args.command == "project" and args.project_command == "command-preview":
-        require_bound_project(args.target, args.home)
-        command = resolve_project_command(load_project_profile(args.target), args.name)
+        failures = {}
+        try:
+            require_bound_project(args.target, args.home)
+            profile = load_project_profile(args.target)
+        except (OSError, ValueError) as error:
+            failures = {"code": "invalid_project", "message": str(error)}
+        else:
+            try:
+                command = resolve_project_command(profile, args.name)
+            except KeyError as error:
+                failures = {"code": "undeclared_command", "message": error.args[0]}
+            except ValueError as error:
+                failures = {"code": "unavailable_command", "message": str(error)}
+        if failures:
+            if args.json:
+                print(json.dumps({"error": failures}, ensure_ascii=False))
+                parser.exit(1)
+            parser.exit(1, f"{failures['message']}\n")
         print(json.dumps(command, ensure_ascii=False, indent=2) if args.json else command)
     elif args.command == "project" and args.project_command in {"journal", "release-notes"}:
         try:

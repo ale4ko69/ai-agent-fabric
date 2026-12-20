@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import codex_project, distribution, project_install, project_update
+from ai_agent_fabric import codex_project, copilot_project, distribution, project_install, project_update
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -55,7 +55,7 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         self.assertEqual(self.database.read_bytes(), before)
         self.assertFalse((self.project / project_update.UPDATE_JOURNAL).exists())
         self.assertEqual(preview["from_release"], "0.1.31")
-        self.assertEqual(preview["to_release"], "0.1.37")
+        self.assertEqual(preview["to_release"], distribution._source_version(SOURCE))
         self.assertEqual(preview["memory"]["schema_version"], 13)
         with self.assertRaisesRegex(ValueError, "preview changed"):
             project_update.update_project_only(self.project, SOURCE, expected_preview_sha256="0" * 64, offline_confirmed=True)
@@ -82,11 +82,35 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
         result = self._apply(self._preview())
         self.assertEqual(result["status"], "updated")
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
-        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.37")
+        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], distribution._source_version(SOURCE))
         with closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 17)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
+            self.assertIsNone(connection.execute("SELECT client FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0])
         self.assertFalse((self.project / project_update.UPDATE_JOURNAL).exists())
+
+    def test_update_preserves_binding_and_refreshes_managed_copilot_agents(self) -> None:
+        preview = copilot_project.copilot_project_preview(self.project)
+        copilot_project.install_copilot_project(self.project, expected_preview_sha256=preview["preview_sha256"])
+        agent = self.project / ".github/agents/socrates.agent.md"
+        original = agent.read_bytes()
+        agent.write_bytes(original + b"\nUser edit\n")
+        with self.assertRaisesRegex(ValueError, r"Managed Copilot.*socrates\.agent\.md.*back up.*replaces"):
+            self._preview()
+        self.assertTrue(agent.read_bytes().endswith(b"User edit\n"))
+        agent.write_bytes(original)
+        render = copilot_project.render_project_agents
+
+        def new_agents(*args):
+            return {name: content + b"\nNew release.\n" for name, content in render(*args).items()}
+
+        with mock.patch.object(copilot_project, "render_project_agents", side_effect=new_agents):
+            self._apply(self._preview())
+        self.assertEqual(agent.read_bytes(), original + b"\nNew release.\n")
+        active = copilot_project.copilot_project_preview(self.project)
+        self.assertEqual(active["clients"], ["codex", "copilot"])
+        self.assertEqual(active["fabric_release"], distribution._source_version(SOURCE))
+        self.assertEqual(active["status"], "installed")
 
     def test_interruption_before_switch_can_repair_or_roll_back(self) -> None:
         preview = self._preview()
@@ -230,13 +254,13 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
             result = project_update.repair_project_only(self.project, SOURCE, expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
         self.assertEqual(result["status"], "cleanup-complete")
 
-    def test_repair_after_each_committed_cleanup_deletion(self) -> None:
-        """Interrupt each real cleanup deletion and resume via public repair."""
+    def test_repair_after_committed_cleanup_boundaries(self) -> None:
         old_root = self.project / project_install.RUNTIME_DIRECTORY / "releases" / "0.1.31"
         evidence_root = self.project / project_update.UPDATE_DIRECTORY
         terminal = {self.project / name for name in (
             project_update.UPDATE_JOURNAL, project_update.UPDATE_COMMITTED, project_update.UPDATE_CLEAN)}
         removed = []
+        faults = ["old release manifest", "staging evidence file", "committed marker"]
         original_unlink, original_rmdir = Path.unlink, Path.rmdir
 
         def is_cleanup(path):
@@ -246,36 +270,50 @@ class ProjectOnlyUpdateTest(unittest.TestCase):
             original_unlink(path, *args, **kwargs)
             if is_cleanup(path):
                 removed.append(path.relative_to(self.project).as_posix())
-                raise OSError("injected after cleanup deletion")
+            if path == old_root / "release-manifest.json":
+                fault = "old release manifest"
+            elif path.parent == evidence_root:
+                fault = "staging evidence file"
+            elif path == self.project / project_update.UPDATE_COMMITTED:
+                fault = "committed marker"
+            else:
+                return
+            if faults and fault == faults[0]:
+                faults.pop(0)
+                raise OSError(f"injected after deleting {fault}")
 
         def rmdir(path, *args, **kwargs):
             original_rmdir(path, *args, **kwargs)
             if is_cleanup(path):
                 removed.append(path.relative_to(self.project).as_posix() + "/")
-                raise OSError("injected after cleanup deletion")
 
         preview = self._preview()
         original_tree = {p.relative_to(self.project).as_posix() for p in old_root.rglob("*")}
         original_tree.add(old_root.relative_to(self.project).as_posix())
         with (mock.patch("ai_agent_fabric.project_processes.active_project_processes", return_value=[]),
               mock.patch.object(Path, "unlink", unlink), mock.patch.object(Path, "rmdir", rmdir)):
-            with self.assertRaisesRegex(OSError, "injected after cleanup deletion"):
+            with self.assertRaisesRegex(OSError, "injected after deleting old release manifest"):
                 project_update.update_project_only(self.project, SOURCE,
                     expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
-            while any(path.exists() for path in terminal):
+            for fault in ("staging evidence file", "committed marker"):
                 self.assertEqual(self.sentinel.read_bytes(), b"owner data")
                 pending = project_update.project_recovery_preview(self.project, SOURCE)
-                with self.assertRaisesRegex(OSError, "injected after cleanup deletion"):
+                with self.assertRaisesRegex(OSError, f"injected after deleting {fault}"):
                     project_update.repair_project_only(self.project, SOURCE,
                         expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
+            pending = project_update.project_recovery_preview(self.project, SOURCE)
+            result = project_update.repair_project_only(self.project, SOURCE,
+                expected_preview_sha256=pending["preview_sha256"], offline_confirmed=True)
+        self.assertEqual(result["status"], "cleanup-complete")
+        self.assertFalse(any(path.exists() for path in terminal | {old_root, evidence_root}))
         self.assertEqual(len(removed), len(set(removed)))
         self.assertTrue(original_tree.issubset({name.rstrip("/") for name in removed}))
         self.assertEqual(sum(name.startswith(project_update.UPDATE_DIRECTORY + "/") and not name.endswith("/") for name in removed), len(preview["files"]))
         self.assertTrue({p.relative_to(self.project).as_posix() for p in terminal}.issubset(set(removed)))
         self.assertEqual(self.sentinel.read_bytes(), b"owner data")
-        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], "0.1.37")
+        self.assertEqual(project_install.load_project_installation(self.project)["fabric_release"], distribution._source_version(SOURCE))
         with closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 17)
             self.assertEqual(connection.execute("SELECT thread_id FROM socrates_chats WHERE session_id='legacy-task'").fetchone()[0], "legacy-socrates")
 
 
@@ -312,4 +350,4 @@ class HistoricalProjectOnlyUpdateTest(unittest.TestCase):
                 result = project_update.update_project_only(project, SOURCE,
                     expected_preview_sha256=plan["preview_sha256"], offline_confirmed=True)
             self.assertEqual(result["status"], "updated")
-            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.37")
+            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], distribution._source_version(SOURCE))

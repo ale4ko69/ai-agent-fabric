@@ -1,7 +1,10 @@
 import copy
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,9 +24,11 @@ try:
 except ImportError:
     jsonschema = None
 
-from ai_agent_fabric import codex_project, distribution, project_install
-from ai_agent_fabric.entrypoints import restore_task, start_task
+from ai_agent_fabric import client_launch, codex_project, copilot_project, distribution, project_install
+from ai_agent_fabric.entrypoints import observe_tasks, restore_task, start_task
+from ai_agent_fabric.memory import claim_socrates_chat, record, transfer_socrates_chat
 from ai_agent_fabric.socrates import transition_step
+from ai_agent_fabric.task_export_contract import collect
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -51,6 +56,93 @@ class CodexProjectTest(unittest.TestCase):
             [sys.executable, "-I", "-S", "-B", str(self.project / project_install.LAUNCHER), *arguments],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
+
+    def test_pinned_launch_help_and_unavailable_client(self) -> None:
+        help_result = self.launcher("--help")
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("launch", help_result.stdout)
+        help_result = self.launcher("launch", "--help")
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("{copilot,codex,cloud}", help_result.stdout)
+
+        for client, message in (
+            ("cloud", "No Cloud provider is configured"),
+            ("copilot", "Client is not bound to this project: copilot"),
+            ("codex", "Codex adapter is not installed"),
+        ):
+            with self.subTest(client=client):
+                result = self.launcher("launch", client)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_copilot_delegates_fabric_context_and_memory_to_socrates_only(self) -> None:
+        agents = self.release / copilot_project.AGENT_DIRECTORY
+        for persona in codex_project.PERSONAS.values():
+            with self.subTest(persona=persona):
+                text = (agents / f"{persona}.agent.md").read_text(encoding="utf-8")
+                adapter = text.split("Canonical role:", 1)[0]
+                if persona == "socrates":
+                    self.assertIn("project agent-context <project-root> --client copilot", adapter)
+                    self.assertIn("specialist's canonical role", adapter)
+                    self.assertIn("record it in Fabric memory yourself", adapter)
+                else:
+                    self.assertNotIn("project agent-context", adapter)
+                    self.assertIn("context supplied in its handoff", adapter)
+                    self.assertIn("or access Fabric memory directly", adapter)
+        aristotle = (agents / "aristotle.agent.md").read_text(encoding="utf-8")
+        self.assertIn('tools: ["read", "search"]', aristotle)
+        self.assertIn("strict-tools-list: true", aristotle)
+
+    def test_launch_uses_selected_executable_and_preserves_project_state(self) -> None:
+        self.apply_adapter()
+        preview = copilot_project.copilot_project_preview(self.project)
+        copilot_project.install_copilot_project(self.project, expected_preview_sha256=preview["preview_sha256"])
+        files = [self.project / ".agent-fabric" / name for name in ("fabric-binding.json", "memory.db")]
+        before = [path.read_bytes() for path in files]
+        for client in ("codex", "copilot"):
+            with self.subTest(client=client):
+                binary = self.root / f"{client}.exe"
+                with (
+                    mock.patch.object(client_launch.shutil, "which", return_value=str(binary)) as which,
+                    mock.patch.object(client_launch.subprocess, "run", return_value=mock.Mock(returncode=7)) as run,
+                ):
+                    self.assertEqual(client_launch.launch_client(self.project, client), 7)
+                which.assert_called_once_with(client)
+                run.assert_called_once_with([str(binary)], cwd=self.project, check=False)
+        self.assertEqual([path.read_bytes() for path in files], before)
+
+    def test_pinned_tool_catalog_resolves_named_project_commands_without_executing(self) -> None:
+        profile_path = self.project / ".agent-fabric/profile.json"
+        profile = json.loads(profile_path.read_bytes())
+        profile["commands"] = {
+            "lint": {"family": "python", "command": "python lint_project.py"},
+            "test": {"family": "python", "command": "python -m unittest"},
+        }
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+        memory = self.project / ".agent-fabric/memory.db"
+        before = memory.read_bytes()
+
+        def action(command: str, *args: str) -> subprocess.CompletedProcess:
+            return self.launcher("project", command, str(self.project), *args, "--json")
+
+        result = action("tools")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        catalog = json.loads(result.stdout)
+        self.assertEqual(catalog["release"], self.release.name)
+        self.assertEqual([entry["name"] for entry in catalog["project_commands"]], ["lint", "test"])
+        self.assertTrue(all("command" not in entry for entry in catalog["project_commands"]))
+
+        for name in ("lint", "test"):
+            with self.subTest(name=name):
+                result = action("command-preview", name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                resolved = json.loads(result.stdout)
+                self.assertEqual(resolved["name"], name)
+                self.assertEqual(resolved["command"], profile["commands"][name]["command"])
+        denied = action("command-preview", "not-declared")
+        self.assertEqual(denied.returncode, 1, denied.stderr)
+        self.assertEqual(json.loads(denied.stdout)["error"]["code"], "undeclared_command")
+        self.assertEqual(memory.read_bytes(), before)
 
     def test_preview_is_separate_stable_and_writes_nothing(self) -> None:
         before = {path.relative_to(self.project).as_posix(): path.read_bytes() for path in self.project.rglob("*") if path.is_file()}
@@ -101,6 +193,279 @@ class CodexProjectTest(unittest.TestCase):
         for phrase in ("mockups", "reusable components", "verify", "--role design"):
             self.assertIn(phrase, rendered)
         self.assertNotIn("Dev only", context["agent_instructions"])
+
+    def test_add_second_client_to_existing_project_binding(self) -> None:
+        def launch(command: str, client: str, *args: str) -> subprocess.CompletedProcess:
+            return self.launcher("project", command, str(self.project), "--client", client, *args, "--json")
+
+        before = launch("context", "codex")
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertNotEqual(launch("context", "copilot").returncode, 0)
+
+        state = self.project / ".agent-fabric"
+        binding_file = state / "fabric-binding.json"
+        memory = state / "memory.db"
+        receipt = state / "project-installation.json"
+        overlay = state / "project-overlay.md"
+        overlay.write_bytes(
+            b"Shared\n<!-- fabric:agent-instructions begin -->\n"
+            b"<!-- fabric:agent orchestrator begin -->\nSocrates only\n"
+            b"<!-- fabric:agent orchestrator end -->\n<!-- fabric:agent-instructions end -->\n",
+        )
+        original = {path: path.read_bytes() for path in (memory, receipt, overlay)}
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_text(json.dumps(binding), encoding="utf-8")
+
+        contexts = {}
+        roles = {}
+        for client in ("codex", "copilot"):
+            result = launch("context", client)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            contexts[client] = json.loads(result.stdout)
+            result = launch("agent-context", client, "--role", "orchestrator")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            roles[client] = json.loads(result.stdout)
+        self.assertEqual(contexts["copilot"]["client"], "copilot")
+        self.assertEqual(contexts["copilot"]["clients"], ["codex", "copilot"])
+        self.assertEqual(contexts["copilot"]["release_root"], json.loads(before.stdout)["release_root"])
+        self.assertEqual(contexts["copilot"]["project_contracts"], contexts["codex"]["project_contracts"])
+        self.assertEqual(roles["copilot"], roles["codex"])
+        self.assertEqual(roles["copilot"]["agent_instructions"], "Socrates only\n")
+        self.assertNotEqual(launch("context", "claude").returncode, 0)
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+
+        binding["clients"].reverse()
+        binding_file.write_text(json.dumps(binding), encoding="utf-8")
+        invalid = launch("context", "copilot")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("primary client first", invalid.stderr)
+
+    def test_both_bound_clients_restore_the_same_task_without_taking_ownership(self) -> None:
+        task = "shared-restore"
+        start_task(self.project, "Shared task", "small-bug", task)
+        claim_socrates_chat(self.project, task, "codex-test-chat")
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+        memory = self.project / ".agent-fabric/memory.db"
+        before = memory.read_bytes()
+
+        def restore(client: str) -> subprocess.CompletedProcess:
+            return self.launcher("restore", str(self.project), task, "--client", client, "--json")
+
+        codex, copilot = restore("codex"), restore("copilot")
+        self.assertEqual(codex.returncode, 0, codex.stderr)
+        self.assertEqual(copilot.returncode, 0, copilot.stderr)
+        snapshot = json.loads(copilot.stdout)
+        self.assertEqual(snapshot, json.loads(codex.stdout))
+        self.assertEqual(snapshot["task"]["id"], task)
+        self.assertEqual(snapshot["memory"]["socrates_chat"]["thread_id"], "codex-test-chat")
+        self.assertEqual(memory.read_bytes(), before)
+        unknown = restore("claude")
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("Client is not bound", unknown.stderr)
+
+    def test_copilot_adapter_adds_client_without_replacing_project_files(self) -> None:
+        agents = self.project / ".github/agents"
+        agents.mkdir(parents=True)
+        owner = agents / "watchlist-designer.agent.md"
+        owner.write_bytes(b"Owner configuration")
+        conflict = agents / "socrates.agent.md"
+        conflict.write_bytes(b"Owner's Socrates")
+        state = self.project / ".agent-fabric"
+        preserved = (state / "memory.db", state / "project-overlay.md", state / "project-installation.json", owner)
+        before = {path: path.read_bytes() for path in preserved}
+
+        def action(*args: str) -> subprocess.CompletedProcess:
+            return self.launcher("project", "copilot-install", str(self.project), *args, "--json")
+
+        refusal = action("--preview")
+        self.assertNotEqual(refusal.returncode, 0)
+        self.assertIn("Will not overwrite", refusal.stderr)
+        self.assertEqual(conflict.read_bytes(), b"Owner's Socrates")
+        conflict.unlink()
+        preview = action("--preview")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertFalse(conflict.exists())
+        result = action("--apply", "--expected-preview-sha256", json.loads(preview.stdout)["preview_sha256"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual(record["clients"], ["codex", "copilot"])
+        self.assertEqual(len(record["files"]), 9)
+        self.assertTrue((agents / "daedalus.agent.md").is_file())
+        self.assertEqual({path: path.read_bytes() for path in preserved}, before)
+        again = action("--apply", "--expected-preview-sha256", record["preview_sha256"])
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(json.loads(again.stdout)["status"], "installed")
+
+    def test_dual_binding_requires_current_chat_for_step_and_delegation(self) -> None:
+        task = "shared-writer"
+        start_task(self.project, "Shared writer", "small-bug", task)
+        claim_socrates_chat(self.project, task, "current-chat")
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+        before = restore_task(self.project, task)["memory"]
+
+        def run(command: str, *args: str) -> subprocess.CompletedProcess:
+            return self.launcher("socrates", command, str(self.project), "--session", task, *args, "--json")
+
+        step = ("--step", "intake", "--status", "done", "--closure-artifact",
+                f"docs/specs/active/{task}/tasks.md", "--closure-reason", "Checked intake")
+        missing = run("step", *step)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("--thread-id is required", missing.stderr)
+        stale = run("step", *step, "--thread-id", "stale-chat")
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("current Socrates chat", stale.stderr)
+        request = json.dumps({
+            "idempotency_key": "shared-writer-explore", "session_id": task,
+            "agent": "explore", "task_id": task, "scope_artifact": "tasks.md",
+            "input_artifacts": ["tasks.md"], "required_outputs": ["report.md"],
+        })
+        stale_request = run("submit-request", "--request", request, "--thread-id", "stale-chat")
+        self.assertNotEqual(stale_request.returncode, 0)
+        self.assertIn("current Socrates chat", stale_request.stderr)
+        self.assertEqual(restore_task(self.project, task)["memory"], before)
+
+        current = run("step", *step, "--thread-id", "current-chat")
+        self.assertEqual(current.returncode, 0, current.stderr)
+        current_request = run("submit-request", "--request", request, "--thread-id", "current-chat")
+        self.assertEqual(current_request.returncode, 0, current_request.stderr)
+        denied = run("dispatch-request", "--key", "shared-writer-explore", "--thread-id", "stale-chat")
+        self.assertNotEqual(denied.returncode, 0)
+        allowed = run("dispatch-request", "--key", "shared-writer-explore", "--thread-id", "current-chat")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertTrue(json.loads(allowed.stdout)["dispatched"])
+
+    def test_dual_binding_rejects_task_trace_writes_from_a_stale_chat(self) -> None:
+        task = "shared-trace"
+        start_task(self.project, "Shared trace", "small-bug", task)
+        claim_socrates_chat(self.project, task, "current-chat")
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+        harness = self.project / ".agent-fabric/harness"
+        choices = (
+            ("signals.jsonl", "socrates", "signal", str(self.project), "--task-id", task, "--category", "friction"),
+            ("trace.jsonl", "harness", "checkpoint", str(self.project), "--session", task, "--gate", "intake",
+             "--evidence", '["task-classification", "task-state"]'),
+        )
+        for filename, *command in choices:
+            with self.subTest(command=command[1]):
+                output = harness / filename
+                before = output.read_bytes() if output.is_file() else b""
+                result = self.launcher(*command, "--thread-id", "stale-chat", "--json")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("current Socrates chat", result.stderr)
+                self.assertEqual(output.read_bytes() if output.is_file() else b"", before)
+                result = self.launcher(*command, "--thread-id", "current-chat", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(output.read_bytes().splitlines()), len(before.splitlines()) + 1)
+
+    def test_two_bound_clients_progress_independent_tasks_concurrently(self) -> None:
+        owners = (("codex", "codex-task", "codex-test-chat"), ("copilot", "copilot-task", "copilot-test-chat"))
+        for _, task, _ in owners:
+            start_task(self.project, task, "small-bug", task)
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+
+        def claim(owner: tuple[str, str, str]) -> subprocess.CompletedProcess:
+            client, task, chat = owner
+            return self.launcher(
+                "socrates", "claim", str(self.project), "--session", task, "--thread-id", chat, "--client", client, "--json",
+            )
+
+        def close_intake(task: str, chat: str) -> subprocess.CompletedProcess:
+            return self.launcher(
+                "socrates", "step", str(self.project), "--session", task, "--thread-id", chat,
+                "--step", "intake", "--status", "done", "--closure-artifact",
+                f"docs/specs/active/{task}/tasks.md", "--closure-reason", "Checked intake", "--json",
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for result in pool.map(claim, owners):
+                self.assertEqual(result.returncode, 0, result.stderr)
+            rejected = [pool.submit(close_intake, owners[index][1], owners[1 - index][2]) for index in range(2)]
+            for future in rejected:
+                result = future.result()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("current Socrates chat", result.stderr)
+            accepted = [pool.submit(close_intake, task, chat) for _, task, chat in owners]
+            for future in accepted:
+                result = future.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        for client, task, chat in owners:
+            result = self.launcher("restore", str(self.project), task, "--client", client, "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            memory = json.loads(result.stdout)["memory"]
+            self.assertEqual(memory["socrates_chat"]["thread_id"], chat)
+            self.assertEqual(memory["socrates_chat"]["client"], client)
+            self.assertEqual(memory["lifecycle"]["next_action"], "evidence")
+
+    def test_task_handoff_preserves_progress_and_fences_the_previous_chat(self) -> None:
+        task = "shared-handoff"
+        start_task(self.project, "Shared handoff", "small-bug", task)
+        claim_socrates_chat(self.project, task, "codex-test-chat", client="codex")
+        artifact = f"docs/specs/active/{task}/tasks.md"
+        transition_step(self.project, task, "intake", "done", artifact, "Checked intake", thread_id="codex-test-chat")
+        binding_file = self.project / ".agent-fabric/fabric-binding.json"
+        binding = json.loads(binding_file.read_bytes())
+        binding.update(schema_version=2, clients=["codex", "copilot"])
+        binding_file.write_bytes(json.dumps(binding).encode("utf-8"))
+        before = restore_task(self.project, task)["memory"]
+        def exported_adapter() -> str | None:
+            with closing(sqlite3.connect(self.project / ".agent-fabric/memory.db")) as connection:
+                return collect(connection, {task: f"docs/specs/active/{task}"})["lifecycle"][0]["adapter"]
+
+        self.assertEqual(exported_adapter(), "codex")
+        command = ("socrates", "transfer", str(self.project), "--session", task,
+                   "--from-thread-id", "codex-test-chat", "--to-thread-id", "copilot-test-chat",
+                   "--to-client", "copilot", "--json")
+        probe = self.launcher(*command)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        preview = json.loads(probe.stdout)
+        denied = self.launcher(*command, "--apply")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("interactive owner confirmation", denied.stderr)
+        self.assertEqual(restore_task(self.project, task)["memory"], before)
+
+        changed_action = {**preview, "next_action": "intake"}
+        args = (self.project, task, "codex-test-chat", "copilot-test-chat", "copilot")
+        with self.assertRaisesRegex(ValueError, "fresh preview"):
+            transfer_socrates_chat(*args, expected=changed_action)
+        transfer_socrates_chat(*args, expected=preview)
+        self.assertEqual(exported_adapter(), "copilot")
+        after = restore_task(self.project, task)["memory"]
+        self.assertEqual(after["lifecycle"], before["lifecycle"])
+        self.assertEqual(after["steps"], before["steps"])
+        self.assertEqual(after["socrates_chat"]["client"], "copilot")
+        self.assertEqual(after["records"][-1]["evidence"]["old_thread_id"], "codex-test-chat")
+        self.assertEqual(after["records"][-1]["kind"], "socrates-chat-transferred")
+        self.assertEqual(observe_tasks(self.project, [task])["tasks"][0]["client"], "copilot")
+        with self.assertRaisesRegex(ValueError, "dedicated claim or transfer"):
+            record(self.project, task, "socrates-chat-transferred", "orchestrator", "Forged handoff", {})
+        with self.assertRaisesRegex(PermissionError, "current Socrates chat"):
+            transition_step(self.project, task, "evidence", "done", artifact, "Old write", thread_id="codex-test-chat")
+        with self.assertRaisesRegex(ValueError, "fresh session"):
+            transfer_socrates_chat(self.project, task, "copilot-test-chat", "codex-test-chat", "codex")
+        transition_step(self.project, task, "evidence", "done", artifact, "New write", thread_id="copilot-test-chat")
+        self.assertEqual(restore_task(self.project, task)["memory"]["lifecycle"]["next_action"], "implementation")
+
+        reverse_args = (self.project, task, "copilot-test-chat", "fresh-codex-test-chat", "codex")
+        reverse_preview = transfer_socrates_chat(*reverse_args)
+        transfer_socrates_chat(*reverse_args, expected=reverse_preview)
+        reverse_state = restore_task(self.project, task)["memory"]
+        self.assertEqual(reverse_state["socrates_chat"]["client"], "codex")
+        self.assertEqual(reverse_state["lifecycle"]["next_action"], "implementation")
+        self.assertEqual(reverse_state["records"][-1]["evidence"]["old_client"], "copilot")
 
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)

@@ -17,7 +17,7 @@
       "type": "string",
       "pattern": "^(?!(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9])(?:\\.|$))[0-9A-Za-z](?:[0-9A-Za-z._+-]*[0-9A-Za-z_+-])?(?![\\s\\S])"
     },
-    "client": {"const": "codex"},
+    "client": {"enum": ["codex", "copilot"]},
     "client_activation": {"const": "none"},
     "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "preview_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},

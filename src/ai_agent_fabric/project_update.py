@@ -16,7 +16,8 @@ from typing import Any
 from . import distribution
 from .agent_profiles import default_profiles
 from .clients import detect_client
-from .codex_project import AGENT_DIRECTORY, PERSONAS, PENDING, RECEIPT, _links, codex_project_status, render_project_agents
+from .codex_project import AGENT_DIRECTORY, PERSONAS, PENDING, RECEIPT, _links, codex_project_status
+from . import copilot_project
 from .codex_journal import EVENTS as CODEX_EVENTS
 from .environment import detect_environment
 from .gates import default_gates
@@ -24,7 +25,7 @@ from .memory import MEMORY_SCHEMA_VERSION
 from .project_git import MEMORY_PATH, MEMORY_SIDECARS, project_git_plan
 from .project_install import (LAUNCHER, PROJECT_RECEIPT, PROJECT_RELEASE_EPOCH, RUNTIME_DIRECTORY,
     _check_case_alias, _check_path, _digest, _json_bytes, _launcher, _portable_component, _runtime_exclude_paths,
-    _snapshot, checked_directory, load_project_installation, observe_runtime_git_ownership)
+    _project_agent_assets, _snapshot, checked_directory, load_project_installation, observe_runtime_git_ownership)
 
 
 UPDATE_JOURNAL = ".agent-fabric/project-update.json"
@@ -312,9 +313,7 @@ def _release_snapshot(project: Path, source: Path, version: str) -> tuple[dict[s
     profiles = default_profiles()
     files[f"{prefix}/core/agent-profiles.json"] = _json_bytes(profiles)
     files[f"{prefix}/core/gates.json"] = _json_bytes(default_gates())
-    companions = {persona: files[f"{prefix}/docs/agents/{persona}.md"] for persona in PERSONAS.values()}
-    rendered = render_project_agents(profiles, companions)
-    files.update({f"{prefix}/{AGENT_DIRECTORY}/{persona}.toml": data for persona, data in rendered.items()})
+    files.update(_project_agent_assets(files, prefix, profiles))
     manifest = {
         "schema_version": 2, "version": version, "created_at": PROJECT_RELEASE_EPOCH,
         "memory": {"schema_version": MEMORY_SCHEMA_VERSION, "minimum_compatible": 0},
@@ -356,12 +355,20 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
         adapter_record = json.loads(adapter_bytes.decode("utf-8"))
         if adapter_record["schema_version"] == 2:
             from .codex_files import observe_file, backup_name
+            from .project_install import _managed_agent_conflict
             old_baselines = {entry["path"]: entry["sha256"] for entry in adapter_record["files"]}
+            changes = {}
+            old_agents = project / RUNTIME_DIRECTORY / "releases" / receipt["fabric_release"] / AGENT_DIRECTORY
             for name in sorted(f".codex/agents/{persona}.toml" for persona in PERSONAS.values()):
                 path = project / name
                 observed = observe_file(path)
+                if name in old_baselines and observed is not None and observed["sha256"] != old_baselines[name]:
+                    changes[name] = str(old_agents / path.name)
+                    continue
                 backup = backup_name(path).relative_to(project).as_posix() if observed is not None and observed["sha256"] != old_baselines.get(name) else None
                 agent_files.append({"path": name, "old": observed, "backup": backup})
+            if changes:
+                raise _managed_agent_conflict("Codex", changes, receipt["fabric_release"])
             _assert_agent_git_visibility(project, [item["backup"] for item in agent_files if item["backup"]])
     version = distribution._source_version(source)
     distribution._validate_version(version)
@@ -379,6 +386,18 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
     distribution.validate_project_binding(binding)
     memory = _memory_state(project)
     old_manifest = distribution._validate_installed_release(project / RUNTIME_DIRECTORY, receipt["fabric_release"])
+    copilot_receipt = project / copilot_project.RECEIPT
+    _check_case_alias(copilot_receipt)
+    copilot_hashes = {}
+    if os.path.lexists(copilot_receipt):
+        copilot = copilot_project.copilot_project_preview(project)
+        if "copilot" not in distribution.binding_clients(binding) or copilot["status"] != "installed":
+            raise ValueError("Copilot adapter binding and installation must agree before updating")
+        expected = copilot_project.installation_record(receipt["fabric_release"], old_manifest["files"])
+        copilot_hashes = {copilot_project.RECEIPT: _sha(copilot_receipt.read_bytes()), **expected["files"]}
+        for origin in copilot_project.agent_paths().values():
+            if f"{RUNTIME_DIRECTORY}/releases/{version}/{origin}" not in files:
+                raise ValueError(f"Target release is missing a managed Copilot agent: {origin}")
     old_memory = old_manifest["memory"]
     if memory["schema_version"] > old_memory["schema_version"] or memory["schema_version"] < old_memory["minimum_compatible"]:
         raise ValueError("Memory schema is not compatible with the current release")
@@ -391,6 +410,7 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
         record_paths.append(RECEIPT)
         record_paths.extend(link["path"] for link in adapter_record["links"])
         record_paths.extend(entry["path"] for entry in agent_files)
+    record_paths.extend(copilot_hashes)
     temporary_paths = [name + ".fabric-update.tmp" for name in record_paths]
     agent_stage_paths = [_agent_update_stage_name(item["path"]) for item in agent_files]
     for name in agent_stage_paths:
@@ -416,6 +436,7 @@ def project_update_preview(target: str | Path, source_root: str | Path) -> dict[
                     "old_links": adapter_record["links"] if adapter_owned else [],
                     "new_links": (_links(version)[1:] if adapter_owned and adapter_record["schema_version"] == 2 else _links(version)) if adapter_owned else [],
                     **({"agent_files": agent_files} if adapter_owned and adapter_record["schema_version"] == 2 else {})},
+        **({"copilot_hashes": copilot_hashes} if copilot_hashes else {}),
         "memory": {**memory, "to_schema": MEMORY_SCHEMA_VERSION,
                    "migration_required": memory["schema_version"] < MEMORY_SCHEMA_VERSION,
                    "rollback_limit": "refuse if migrated memory exceeds the old release"},
@@ -491,6 +512,13 @@ def _target_records(project: Path, plan: dict[str, Any], release_files: dict[str
             adapter["files"] = updated
         validate_codex_project_installation(adapter)
         result[RECEIPT] = _json_bytes(adapter)
+    if plan.get("copilot_hashes"):
+        prefix = f"{RUNTIME_DIRECTORY}/releases/{plan['to_release']}"
+        agents = copilot_project.agent_paths()
+        result.update({dest: release_files[f"{prefix}/{origin}"] for dest, origin in agents.items()})
+        result[copilot_project.RECEIPT] = _json_bytes(copilot_project.installation_record(
+            plan["to_release"], {origin: _sha(result[dest]) for dest, origin in agents.items()},
+        ))
     return result
 
 
@@ -551,7 +579,8 @@ def _prepare_journal(project: Path, source: Path, plan: dict[str, Any],
             _check_path(path, owned=True)
             old = path.read_bytes()
         expected = plan["binding_sha256"] if name == ".agent-fabric/fabric-binding.json" else (
-            plan["adapter"]["receipt_sha256"] if name == RECEIPT else plan["old_hashes"].get(name)
+            plan["adapter"]["receipt_sha256"] if name == RECEIPT else
+            plan.get("copilot_hashes", {}).get(name, plan["old_hashes"].get(name))
         )
         if expected is None and isinstance(observation, dict):
             expected = observation["sha256"]
@@ -642,6 +671,11 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
         expected_paths.add(RECEIPT)
         if v2:
             expected_paths.update(entry["path"] for entry in agents)
+    copilot_hashes = plan.get("copilot_hashes", {})
+    copilot_paths = [copilot_project.RECEIPT, *copilot_project.agent_paths()] if copilot_hashes else []
+    if not isinstance(copilot_hashes, dict) or set(copilot_hashes) != set(copilot_paths):
+        raise ValueError("Invalid journal Copilot adapter inventory")
+    expected_paths.update(copilot_paths)
     if not isinstance(payload["records"], dict) or set(payload["records"]) != expected_paths:
         raise ValueError("Unexpected journal record paths")
     def decode(value: Any) -> bytes:
@@ -657,7 +691,8 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
             raise ValueError("Invalid journal record pair")
         old_records[name], new_records[name] = (None if pair["old"] is None else decode(pair["old"])), decode(pair["new"])
         expected = plan["binding_sha256"] if name == ".agent-fabric/fabric-binding.json" else (
-            adapter["receipt_sha256"] if name == RECEIPT else plan["old_hashes"].get(name))
+            adapter["receipt_sha256"] if name == RECEIPT else
+            copilot_hashes.get(name, plan["old_hashes"].get(name)))
         if expected is None and v2:
             expected = next((item["old"]["sha256"] for item in agents if item["path"] == name and item["old"] is not None), None)
         if (None if old_records[name] is None else _sha(old_records[name])) != expected:
@@ -710,9 +745,18 @@ def _validate_journal(project: Path, source: Path, payload: dict[str, Any]) -> t
             for entry in agents:
                 if (entry["backup"] is not None) != (entry["old"] is not None and entry["old"]["sha256"] != baselines.get(entry["path"])):
                     raise ValueError("Agent backup requirement does not match baseline")
+    if copilot_paths:
+        expected = copilot_project.installation_record(old_version, manifest["files"])
+        old_binding = json.loads(old_records[copilot_project.BINDING])
+        if ("copilot" not in distribution.binding_clients(old_binding)
+                or old_records[copilot_project.RECEIPT] is None
+                or json.loads(old_records[copilot_project.RECEIPT]) != expected
+                or {name: copilot_hashes[name] for name in expected["files"]} != expected["files"]):
+            raise ValueError("Old Copilot adapter does not match its release manifest")
     temporary = [name + ".fabric-update.tmp" for name in [PROJECT_RECEIPT,
         ".agent-fabric/fabric-binding.json", f"{RUNTIME_DIRECTORY}/installation.json", LAUNCHER,
-        *([RECEIPT, *(link["path"] for link in expected_old_links), *([entry["path"] for entry in agents] if v2 else [])] if has_adapter else [])]]
+        *([RECEIPT, *(link["path"] for link in expected_old_links), *([entry["path"] for entry in agents] if v2 else [])] if has_adapter else []),
+        *copilot_paths]]
     if plan.get("temporary_paths") != temporary:
         raise ValueError("Unexpected journal temporary paths")
     expected_git_paths = [*_runtime_exclude_paths(files), UPDATE_JOURNAL, UPDATE_DIRECTORY, UPDATE_LOCK,
@@ -1488,6 +1532,8 @@ def _run_forward(project: Path, source: Path, payload: dict[str, Any], journal: 
     order = [".agent-fabric/fabric-binding.json", f"{RUNTIME_DIRECTORY}/installation.json"]
     if RECEIPT in old_records:
         order.append(RECEIPT)
+    if copilot_project.RECEIPT in old_records:
+        order.extend([*copilot_project.agent_paths(), copilot_project.RECEIPT])
     order.append(PROJECT_RECEIPT)
     for name in order:
         _assert_journal(project, journal)
@@ -1734,7 +1780,9 @@ def rollback_project_only(target: str | Path, source_root: str | Path, *, expect
                         raise ValueError("Published agent identity changed before rollback")
                     _clear_agent_update_stage(project, name, staged)
             for name in reversed([LAUNCHER, *[entry["path"] for entry in payload["plan"]["adapter"].get("agent_files", [])], ".agent-fabric/fabric-binding.json", f"{RUNTIME_DIRECTORY}/installation.json",
-                                  *([RECEIPT] if RECEIPT in old else []), PROJECT_RECEIPT]):
+                                  *([RECEIPT] if RECEIPT in old else []),
+                                  *([*copilot_project.agent_paths(), copilot_project.RECEIPT] if copilot_project.RECEIPT in old else []),
+                                  PROJECT_RECEIPT]):
                 _assert_journal(project, journal)
                 _switch_record(project, name, new[name], old[name])
             for old_link, new_link in zip(payload["plan"]["adapter"]["old_links"], payload["plan"]["adapter"]["new_links"]):

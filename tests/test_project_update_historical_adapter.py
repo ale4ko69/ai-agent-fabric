@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ai_agent_fabric import codex_project, project_install, project_update
+from ai_agent_fabric import codex_project, distribution, project_install, project_update
 import test_project_update_preservation as preservation
 import test_project_update_phases as phases
 
@@ -87,7 +87,7 @@ class HistoricalAdapterUpdateTest(unittest.TestCase):
                 result = project_update.update_project_only(project, phases.SOURCE,
                     expected_preview_sha256=preview["preview_sha256"], offline_confirmed=True)
             self.assertEqual(result["status"], "updated")
-            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], "0.1.37")
+            self.assertEqual(project_install.load_project_installation(project)["fabric_release"], distribution._source_version(phases.SOURCE))
             self.assertEqual(codex_project.codex_project_status(project)["file_installation"], "installed")
             for name, data in files_before.items():
                 self.assertEqual((project / name).read_bytes(), data, name)

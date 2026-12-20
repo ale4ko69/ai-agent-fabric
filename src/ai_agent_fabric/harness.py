@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from .gates import load_gates, validate_checkpoint
 from .socrates import record_guard_failure
-from .memory import mark_guard_trace_delivered, pending_guard_traces, pending_requests, pending_results, require_current_schema, restore
+from .memory import mark_guard_trace_delivered, pending_guard_traces, pending_requests, pending_results, require_current_schema, restore, socrates_write_scope
 from .task_specs import package_path
 from .distribution import default_fabric_home, project_status, release_path
 from .project_state import state_path
@@ -21,6 +21,7 @@ TRACE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 TRACE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 TRACE_STRING_FIELDS = {"kind", "gate", "transition", "task_id", "actor", "status", "idempotency_key"}
 TRACE_LIST_FIELDS = {"required_evidence", "supplied_evidence", "artifacts"}
+TOOL_FIRST_SIGNAL_CATEGORIES = {"repeated-deterministic-work", "duplicate-script", "redundant-validation"}
 RETROSPECTIVE_SIGNAL_CATEGORIES = {
     "user-correction",
     "agent-drift",
@@ -30,7 +31,7 @@ RETROSPECTIVE_SIGNAL_CATEGORIES = {
     "repeated-failure",
     "security-concern",
     "friction",
-}
+} | TOOL_FIRST_SIGNAL_CATEGORIES
 SECRET_VALUE_PATTERNS = (
     re.compile(r"(?:^|[^a-z0-9])(sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|xox[baprs]-[a-z0-9-]{10,}|akia[0-9a-z]{16})(?:$|[^a-z0-9])", re.IGNORECASE),
     re.compile(r"eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}", re.IGNORECASE),
@@ -92,6 +93,7 @@ def record_checkpoint(
     session_id: str | None = None,
     failure_id: str | None = None,
     failure_artifact: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate a gate; a genuine validation failure becomes its Socrates Guard."""
     root = project_root.resolve()
@@ -111,11 +113,13 @@ def record_checkpoint(
         if not all(isinstance(value, str) and value for value in (session_id, failure_id, failure_artifact)):
             raise
         failure = record_guard_failure(
-            root, session_id, failure_id, failure_id, "checkpoint", failure_artifact, home
+            root, session_id, failure_id, failure_id, "checkpoint", failure_artifact, home,
+            thread_id=thread_id,
         )
         flush_guard_traces(root)
         return {"checkpoint": {"gate": gate_id, "status": "failed", "reason": str(error)}, "failure": failure["failure"]}
-    _append_trace(root, {"kind": "gate-checkpoint", **checkpoint})
+    with socrates_write_scope(root, session_id, thread_id):
+        _append_trace(root, {"kind": "gate-checkpoint", **checkpoint})
     return checkpoint
 
 
@@ -166,6 +170,12 @@ def retrospective_input(project_root: Path) -> dict[str, Any]:
             "write_policy": "Do not edit instructions, profiles, workflow, or global Fabric from this input. Kepler and a human must review proposals first.",
         },
     }
+    if any(signal["category"] in TOOL_FIRST_SIGNAL_CATEGORIES for signal in signals):
+        report["instructions"]["tool_first"] = (
+            "Compare the referenced evidence with the shared tool catalog and project profile. "
+            "Distinguish justified repeats from redundant work and propose one bounded reusable tool or focused rerun. "
+            "Report only observed savings; do not change policy or enable new permissions."
+        )
     if "maintenance" in load_capabilities(root)["enabled_packs"]:
         config = retrospective_config(root)
         report["maintenance_context"] = {

@@ -15,6 +15,7 @@ from .identifiers import require_task_id
 from .memory import SCHEMA
 
 LIFECYCLE_STATUS = frozenset(('active', 'awaiting-owner-approval', 'blocked', 'escalated', 'completed'))
+TASK_ADAPTERS = frozenset(('codex', 'copilot', 'claude'))
 NEXT_ACTION = frozenset(('intake', 'evidence', 'discovery', 'plan', 'kepler', 'human-approval', 'implementation',
                          'review', 'validation', 'close-out', 'rollout', 'awaiting-socrates-chat',
                          'user-escalation', 'guard-blocked', 'owner-approval', 'archive', 'archived'))
@@ -70,9 +71,12 @@ def collect(connection: sqlite3.Connection, packages: dict[str, str]) -> dict:
         # The first SELECT, not BEGIN, establishes the read snapshot.
         connection.execute('SELECT count(*) FROM sqlite_master').fetchone()
         version = connection.execute('PRAGMA user_version').fetchone()[0]
-        if version not in (14, 15, 16):
+        if version not in (14, 15, 16, 17):
             raise ValueError('unsupported memory version')
-        for table, expected in _COLUMNS.items():
+        columns = dict(_COLUMNS)
+        if version >= 17:
+            columns['socrates_chats'] = ('session_id', 'thread_id', 'status', 'created_at', 'claimed_at', 'client')
+        for table, expected in columns.items():
             row = connection.execute('SELECT type,sql FROM sqlite_master WHERE name=?', (table,)).fetchone()
             expected_sql = re.search(r'CREATE TABLE IF NOT EXISTS ' + table + r' \(.*?\n\);', SCHEMA, re.S)
             normalize = lambda sql: re.sub(r'\s+', '', sql).replace('IFNOTEXISTS', '').removesuffix(';')
@@ -81,18 +85,29 @@ def collect(connection: sqlite3.Connection, packages: dict[str, str]) -> dict:
             actual = tuple(row[1] for row in connection.execute(f'PRAGMA table_info({table})'))
             if actual != expected:
                 raise ValueError('unsupported memory schema')
-        rows = connection.execute('SELECT session_id,task_package,status,next_action FROM task_lifecycles LIMIT ?', (MAX_TASKS + 1,)).fetchall()
+        if version >= 17:
+            rows = connection.execute(
+                "SELECT lifecycle.session_id, task_package, lifecycle.status, next_action, chat.client "
+                "FROM task_lifecycles AS lifecycle LEFT JOIN socrates_chats AS chat "
+                "ON chat.session_id=lifecycle.session_id AND chat.status='claimed' AND chat.thread_id IS NOT NULL "
+                "LIMIT ?", (MAX_TASKS + 1,),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                'SELECT session_id,task_package,status,next_action,NULL FROM task_lifecycles LIMIT ?', (MAX_TASKS + 1,),
+            ).fetchall()
         if len(rows) > MAX_TASKS:
             raise ValueError('too many lifecycles')
         lifecycle, guards, seen = [], [], set()
-        for session, package, status, action in rows:
+        for session, package, status, action, adapter in rows:
             if session not in packages:
                 continue
             if session in seen or package != packages[session]:
                 raise ValueError('ambiguous task binding')
             seen.add(session)
             lifecycle.append({'task_id': session, 'status': status if status in LIFECYCLE_STATUS else None,
-                              'next_action': action if action in NEXT_ACTION else None, 'recorded_at': None})
+                              'next_action': action if action in NEXT_ACTION else None, 'recorded_at': None,
+                              'adapter': adapter if adapter in TASK_ADAPTERS else None})
         total_records = 0
         for table, kind, field, timestamp in (
             ('guard_failures', 'failure', 'status', 'created_at'),
