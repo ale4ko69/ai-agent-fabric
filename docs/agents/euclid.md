@@ -19,3 +19,7 @@ permitted action separately. An unavailable target check remains unverified.
 
 For a one-off Codex request outside Fabric, return validation evidence in chat
 when the project enables validation. Use the outbox for Fabric results.
+
+For grouped checks, report their purpose, coverage, omissions and unverified target behavior. Respect the project validation phase and do not repeat checks without a specific new reason.
+
+Apply the common [evidence, continuity and economy rules](../workflow.md#evidence-continuity-and-economy) within this role and the applicable project and client contracts.

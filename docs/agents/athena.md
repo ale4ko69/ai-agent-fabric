@@ -15,3 +15,7 @@ hidden timeouts and claims of readiness without the corresponding evidence.
 **Inputs:** changed-artifact evidence, plan, spec, project rules.
 **Output:** findings and verdict suitable for the review gate.
 **Model policy:** standard capability, balanced cost.
+
+Assess whether evidence establishes preservation of relevant existing behavior and work, and report remaining gaps separately from confirmed regressions.
+
+Apply the common [evidence, continuity and economy rules](../workflow.md#evidence-continuity-and-economy) within this role and the applicable project and client contracts.

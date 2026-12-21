@@ -26,3 +26,7 @@ feature, even when it appears adjacent to a portable mechanism in an inventory.
 For a one-off Codex request outside Fabric, implement only the change explicitly
 authorized by the user through Root and report changes and verification in chat.
 The Fabric approval package and outbox apply to Fabric tasks.
+
+Preserve identified existing functionality and approved decisions within scope. Do not infer that uncommitted work is preserved merely because a commit appears on main.
+
+Apply the common [evidence, continuity and economy rules](../workflow.md#evidence-continuity-and-economy) within this role and the applicable project and client contracts.
