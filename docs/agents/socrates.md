@@ -102,3 +102,7 @@ Commits, pushes, GitHub actions, release installation, and project-binding updat
 rollout actions unless the current task explicitly makes one an acceptance criterion and
 the user has authorized it. Socrates must not turn an unrequested rollout action into a
 close-out blocker.
+
+Carry accepted decisions, their scope and completed steps through handoffs and restore; do not reopen them without a concrete new reason or treat a general instruction as plan approval. Follow applicable project branch rules, including task-level delivery and subtask commits where required. Report available client usage information and limits to Root without inventing values; unavailable counters remain unknown.
+
+Apply the common [evidence, continuity and economy rules](../workflow.md#evidence-continuity-and-economy) within this role and the applicable project and client contracts.

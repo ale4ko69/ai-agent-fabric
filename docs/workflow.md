@@ -389,3 +389,13 @@ capture or restore this state, but only through the selected adapter. See
 Tracker, repository-host, notification, documentation, and UI/UX actions are not
 workflow prerequisites. A project enables each through a declared capability and
 configuration. No remote update happens solely because a task was opened or resumed.
+
+## Evidence, continuity and economy
+
+Each role distinguishes observations, inferences and hypotheses, references relevant evidence and identifies unknowns. Give research and checks a concrete purpose and expected coverage. Reuse current evidence and accepted decisions; repeat completed work only for a specific new reason such as changed inputs or a confirmed failure. Retain required gates and address confirmed defects.
+
+Root follows actual task state and resumes authorized work where supported, gives concise progress and next actions, and does not request confirmation again for decisions already made within scope. Distinguish installation, discovery, execution and observed behavior; report unavailable capabilities as unknown. Before and after a large task, identify the current client and inspect its usage counter if exposed; report unknown when unavailable. These rules apply to supported local and cloud clients, including Codex and Copilot, without assuming a particular adapter or counter exists or promising automatic monitoring.
+
+Report briefly and coherently what was done, any concrete problem, and the next step. Explain necessary technical terms in plain language and avoid invented or unclear labels.
+
+Honor applicable project task and branch rules in plans and handoffs. Where one task branch is required, finish its PR, merge, main synchronization, change accounting and cleanup before the next task branch. Where separate commits are required for completed subtasks, keep those commits on the task branch; the PR covers the whole task. An additional worktree requires direct owner instruction and an independent task that does not touch the main task files when those project rules apply.

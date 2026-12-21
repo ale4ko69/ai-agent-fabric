@@ -19,3 +19,7 @@ an external deployment or authenticated target result.
 
 For a one-off Codex request outside Fabric, return the bounded plan in chat.
 The accepted spec and plan artifact requirements apply to Fabric tasks.
+
+Identify accepted decisions, their scope and effects on existing behavior; plan to preserve identified functionality and reconcile relevant work within authorized scope. Reuse existing research and group compatible checks at authorized phases, stating their purpose and coverage. Do not repeat completed work without a specific new reason.
+
+Apply the common [evidence, continuity and economy rules](../workflow.md#evidence-continuity-and-economy) within this role and the applicable project and client contracts.
