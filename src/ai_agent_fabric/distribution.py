@@ -713,7 +713,7 @@ def project_update_preview(project_root: Path, release: str, fabric_home: Path |
         "binding": str(binding_path),
         "from_release": binding["fabric_release"],
         "to_release": release,
-        "backup": str(state_path(project, "backups/fabric-binding-<timestamp>.json")),
+        "backup": str(state_path(project, "backups") / "fabric-binding-<timestamp>.json"),
         "memory_migration": {
             "database": str(state_path(project, "memory.db")),
             "from_schema": current_memory_version,
@@ -867,7 +867,7 @@ def project_rollback_preview(project_root: Path, fabric_home: Path | None = None
         "from_release": binding["fabric_release"],
         "to_release": restored["fabric_release"],
         "restore_from": str(backup),
-        "backup_current": str(state_path(project, "backups/fabric-binding-<timestamp>.json")),
+        "backup_current": str(state_path(project, "backups") / "fabric-binding-<timestamp>.json"),
         "memory_schema": current_memory_version,
     }
 

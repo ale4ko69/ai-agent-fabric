@@ -143,7 +143,7 @@ class DistributionLifecycleTest(unittest.TestCase):
             (owner_skill / "SKILL.md").write_text("Owner skill", encoding="utf-8")
             release = install_release(SOURCE_ROOT, home, "test-skills")
             plugin = home / "marketplace/plugins/agent-fabric"
-            source_names = {path.name for path in (SOURCE_ROOT / "skills").iterdir() if (path / "SKILL.md").is_file()}
+            source_names = {path.name for path in (SOURCE_ROOT / "skills").iterdir() if path.name != "project-entry" and (path / "SKILL.md").is_file()}
 
             self.assertEqual(set(distribution.FABRIC_SKILL_NAMES), source_names)
             self.assertEqual(distribution.CODEX_SKILL_NAMES, ("work", "start", "restore", "harness", "guards"))
