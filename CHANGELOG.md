@@ -6,6 +6,12 @@ Entries summarize changes in the repository by the version declared in
 
 ## 0.1.39.dev1 source
 
+- Clarified agent evidence, continuity, and proportional validation guidance,
+  including proof-of-concept boundaries and documented risks.
+- Embedded common workflow guidance in agent instructions for installed clients.
+- Corrected update and rollback preview backup path templates and aligned the
+  global skill inventory expectation with the project-only entry skill.
+
 - In Copilot, Socrates supplies Fabric context to specialists and records their
   responses. Specialists no longer need to invoke the Fabric launcher.
 
