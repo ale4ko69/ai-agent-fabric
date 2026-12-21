@@ -394,6 +394,10 @@ configuration. No remote update happens solely because a task was opened or resu
 
 Each role distinguishes observations, inferences and hypotheses, references relevant evidence and identifies unknowns. Give research and checks a concrete purpose and expected coverage. Reuse current evidence and accepted decisions; repeat completed work only for a specific new reason such as changed inputs or a confirmed failure. Retain required gates and address confirmed defects.
 
+By default, validate the changed function or feature and the behavior directly affected. For text-only changes, inspect the text and its delivery rather than running the whole installer. Run the full suite only for confirmed broad impact or a mandatory project gate, once at the end unless the gate requires another timing. Repeat checks only for a specific new reason. Report unrelated failures and track them separately. Preserve required security checks.
+
+For a proof of concept, scale checks to the experiment's objective and actual environment. A full security audit and a search for every hypothetical threat are not required by default; mandatory checks still apply. Address confirmed serious threats, including during experiments, and protect real data and live infrastructure. Before real use or publication, perform the security checks required for the actual environment and intended use.
+
 Root follows actual task state and resumes authorized work where supported, gives concise progress and next actions, and does not request confirmation again for decisions already made within scope. Distinguish installation, discovery, execution and observed behavior; report unavailable capabilities as unknown. Before and after a large task, identify the current client and inspect its usage counter if exposed; report unknown when unavailable. These rules apply to supported local and cloud clients, including Codex and Copilot, without assuming a particular adapter or counter exists or promising automatic monitoring.
 
 Report briefly and coherently what was done, any concrete problem, and the next step. Explain necessary technical terms in plain language and avoid invented or unclear labels.
