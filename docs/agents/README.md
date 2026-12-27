@@ -23,5 +23,6 @@ pinned registry.
 The request envelope uses the lowercase technical role ID from each profile. Root
 handles entry and recovery, and the claimed Socrates chat owns lifecycle transitions,
 delegation and result acknowledgment. The human owner approves the reviewed plan
-and, in New Product, the separate MVP contract. See the
-[portable workflow](../workflow.md) and [delegation contract](../delegation.md).
+and, in New Product, the separate MVP contract. Specific workflow and Guard outcomes
+can require other owner decisions. See the [portable workflow](../workflow.md) and
+[delegation contract](../delegation.md).

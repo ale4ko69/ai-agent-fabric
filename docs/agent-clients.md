@@ -13,7 +13,7 @@ hooks or Desktop plugin. It does not create/reopen a Socrates chat.
 
 A separate `project codex-install` preview/apply, available only through the scoped
 launcher, installs relative native symlinks for `socrates`, `aristotle`, `plato`,
-`kepler`, `heracles`, `athena`, `euclid` and `metis` through the
+`kepler`, `heracles`, `athena`, `daedalus`, `euclid` and `metis` through the
 `.codex/agents` directory link. The other two links expose
 `.agents/skills/agent-fabric-project` and `.agents/skills/agent-fabric-new-product`.
 The TOMLs contain `name`, `description` and

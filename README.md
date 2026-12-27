@@ -53,11 +53,11 @@ python -I -S -B /path/to/project/.agent-fabric/runtime/bin/ai-agent-fabric.py pr
 python -I -S -B /path/to/project/.agent-fabric/runtime/bin/ai-agent-fabric.py project codex-status /path/to/project --json
 ```
 
-This installs eight persona TOML files under `.codex/agents` and two relative
-skill links under `.agents/skills` for project entry and New Product. Existing Codex
-configuration and unrelated agents and skills are preserved; a conflicting persona
-file is backed up before replacement. Review backups and Git-local exclusions in the
-adapter preview. See [adapter installation and recovery](docs/global-distribution.md#optional-project-adapter-stage).
+This installs nine persona TOML files under `.codex/agents` and two relative
+skill links under `.agents/skills` for project entry and New Product. Any existing
+`.codex` entry blocks a first-time project adapter install, including an empty
+directory. Do not remove or replace existing user state to proceed. Review Git-local
+exclusions in the adapter preview. See [adapter installation and recovery](docs/global-distribution.md#optional-project-adapter-stage).
 
 `file_installation: installed` means only that the adapter files and links are observable
 on the filesystem. **Desktop discovery and claim/restore are unverified.** Root transfers a
@@ -127,6 +127,7 @@ companions are in [`docs/agents`](docs/agents/README.md).
 | Opponent | Kepler | Challenges evidence and plans without silently expanding scope. |
 | Dev | Heracles | Implements approved, bounded changes. |
 | Review | Athena | Reviews changed work against acceptance criteria and evidence. |
+| Design | Daedalus | Designs and verifies project user interfaces within approved scope. |
 | Validation | Euclid | Validates enabled project contracts and assertions. |
 | Maintenance | Metis | Optionally inspects project-local maintenance; Socrates invokes the bounded apply action. |
 
@@ -457,7 +458,7 @@ new request
   -> local correction | small bug | planned work
                                   -> spec -> research -> plan
                                                  -> Kepler verdict
-                                                 -> human approval
+                                                 -> owner decisions required by the selected workflow
                                                  -> scoped implementation
                                                  -> Athena review -> validation
                                                  -> evidence -> close-out
@@ -467,6 +468,8 @@ new request
 For planned work, Aristotle establishes evidence, Plato creates the bounded plan, and
 Kepler independently challenges it. Heracles implements only approved scope. Athena
 reviews changed work; Euclid validates only when the project enables that capability.
+New Product MVP approval and reviewed-plan approval are separate decisions. Other
+owner decisions depend on the selected workflow and any Guard outcome.
 Read the [portable workflow](docs/workflow.md) and [task specifications](docs/task-specs.md).
 The [project journal](docs/cli.md#project-journal-and-release-notes) records completed
 tasks from evidenced close-out facts. Select confirmed tasks explicitly to generate
@@ -535,8 +538,8 @@ See [Guards](docs/guards.md).
 
 ## Current status
 
-This source tree declares version 0.1.37; a bound project may use a different pinned
-release. Run `project context <project> --json` to inspect its version.
+The latest source entry in the release history is 0.1.43; a bound project may use a
+different pinned release. Run `project context <project> --json` to inspect its version.
 
 The core adaptation and Windows/Git-Bash validation are recorded in this repository.
 WSL, native Linux, and unavailable client-delivery variants remain explicit unverified

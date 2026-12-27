@@ -280,14 +280,14 @@ and creates two relative native symlinks:
 ```
 
 Personas are `socrates`, `aristotle`, `plato`, `kepler`, `heracles`, `athena`,
-`euclid`, `metis`. Generation happens during runtime planning, before immutable
+`daedalus`, `euclid`, `metis`. Generation happens during runtime planning, before immutable
 manifest hashing, not during client activation. The adapter stage never modifies
 the release, runtime ownership, binding or task memory.
 
-Existing `.codex` configuration, instructions and unrelated agents remain untouched.
-An existing ordinary persona file is backed up under a unique `.user-backup.N` name
-before replacement, and the result lists backup paths. Existing unrelated
-`.agents/skills` entries remain untouched, and parents must be ordinary directories.
+Any pre-existing `.codex` entry blocks a first-time install, including an empty
+directory. The adapter does not merge, overwrite or back up pre-existing `.codex`
+configuration, instructions or agents. Existing unrelated `.agents/skills` entries
+remain untouched, and parents must be ordinary directories.
 A pending record and per-step intent/completion journal are written around changes.
 After an interruption use `project codex-recover <project> --preview --json`, then
 apply its digest with `--apply --expected-preview-sha256 <digest>`. Recovery verifies
