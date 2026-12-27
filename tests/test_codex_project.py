@@ -640,6 +640,69 @@ class CodexProjectTest(unittest.TestCase):
         self.assertEqual(reverse_state["lifecycle"]["next_action"], "implementation")
         self.assertEqual(reverse_state["records"][-1]["evidence"]["old_client"], "copilot")
 
+    def test_single_client_transfer_supports_same_client_and_verified_legacy_source(self) -> None:
+        same_task = "same-client-transfer"
+        start_task(self.project, "Same client transfer", "small-bug", same_task)
+        claim_socrates_chat(self.project, same_task, "same-source-codex", client="codex")
+        same_before = restore_task(self.project, same_task)["memory"]
+        with self.assertRaisesRegex(ValueError, "destination client is not bound"):
+            transfer_socrates_chat(self.project, same_task, "same-source-codex", "unbound-copilot-chat", "copilot")
+        same_preview = transfer_socrates_chat(
+            self.project, same_task, "same-source-codex", "same-destination-codex", "codex",
+        )
+        self.assertEqual(same_preview["old_client"], "codex")
+        self.assertIsNone(same_preview["source_client_verification"])
+        same_result = transfer_socrates_chat(
+            self.project, same_task, "same-source-codex", "same-destination-codex", "codex",
+            reviewed_preview_sha256=same_preview["preview_sha256"], previewed_at=same_preview["previewed_at"],
+            decision="approve", decision_reference="owner:chat#same-client-transfer",
+            source_quiescent=True, destination_verified=True,
+        )
+        self.assertTrue(same_result["transferred"])
+        same_after = restore_task(self.project, same_task)["memory"]
+        self.assertEqual(same_after["socrates_chat"]["client"], "codex")
+        self.assertEqual(same_after["lifecycle"], same_before["lifecycle"])
+        self.assertEqual(same_after["steps"], same_before["steps"])
+
+        legacy_task = "legacy-client-transfer"
+        start_task(self.project, "Legacy client transfer", "small-bug", legacy_task)
+        claim_socrates_chat(self.project, legacy_task, "legacy-source-codex")
+        source_evidence = {"client": "codex", "reference": "codex:thread-read#legacy-owner"}
+        with self.assertRaisesRegex(ValueError, "explicitly verified"):
+            transfer_socrates_chat(
+                self.project, legacy_task, "legacy-source-codex", "legacy-destination-codex", "codex",
+            )
+        with self.assertRaisesRegex(ValueError, "destination client"):
+            transfer_socrates_chat(
+                self.project, legacy_task, "legacy-source-codex", "legacy-destination-copilot", "copilot",
+                source_client_verification={"client": "copilot", "reference": "copilot:thread-read#wrong-source"},
+            )
+        legacy_preview = transfer_socrates_chat(
+            self.project, legacy_task, "legacy-source-codex", "legacy-destination-codex", "codex",
+            source_client_verification=source_evidence,
+        )
+        self.assertEqual(legacy_preview["verified_old_client"], "codex")
+        self.assertEqual(legacy_preview["source_client_verification"], source_evidence)
+        with self.assertRaisesRegex(ValueError, "fresh preview"):
+            transfer_socrates_chat(
+                self.project, legacy_task, "legacy-source-codex", "legacy-destination-codex", "codex",
+                reviewed_preview_sha256=legacy_preview["preview_sha256"], previewed_at=legacy_preview["previewed_at"],
+                decision="approve", decision_reference="owner:chat#legacy-client-transfer",
+                source_quiescent=True, destination_verified=True,
+                source_client_verification={"client": "codex", "reference": "codex:thread-read#changed-source"},
+            )
+        legacy_result = transfer_socrates_chat(
+            self.project, legacy_task, "legacy-source-codex", "legacy-destination-codex", "codex",
+            reviewed_preview_sha256=legacy_preview["preview_sha256"], previewed_at=legacy_preview["previewed_at"],
+            decision="approve", decision_reference="owner:chat#legacy-client-transfer",
+            source_quiescent=True, destination_verified=True, source_client_verification=source_evidence,
+        )
+        self.assertTrue(legacy_result["transferred"])
+        evidence = restore_task(self.project, legacy_task)["memory"]["records"][-1]["evidence"]
+        self.assertIsNone(evidence["old_client"])
+        self.assertEqual(evidence["verified_old_client"], "codex")
+        self.assertEqual(evidence["source_client_verification"], source_evidence)
+
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)
         record = {key: preview[key] for key in ("schema_version", "mode", "client", "project_root", "fabric_release", "release_manifest_sha256", "format_revision", "preview_sha256", "directories", "links", "desktop_discovery", "claim_restore")}

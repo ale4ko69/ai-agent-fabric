@@ -64,7 +64,11 @@ class ReportDrivenDeliveryTests(unittest.TestCase):
         self.root = Path(self.managed(tempfile.TemporaryDirectory())).resolve()
         self.package = create_task(self.root, "Fake delivery", "planned", self.task)
         memory.initialize(self.root)
-        (self.root / ".agent-fabric/fabric-binding.json").write_text("{}", encoding="utf-8")
+        (self.root / ".agent-fabric/fabric-binding.json").write_text(json.dumps({
+            "schema_version": 2, "fabric_release": "fixture", "client": "codex", "clients": ["codex", "copilot"],
+            "profile": ".agent-fabric/profile.json", "project_overlay": ".agent-fabric/agents",
+            "enabled_packs": [],
+        }), encoding="utf-8")
         self.readiness = {"ready": True, "decision_source": "human"}
         self.managed(patch("ai_agent_fabric.memory.implementation_readiness", return_value=self.readiness))
         self.managed(patch("ai_agent_fabric.socrates.implementation_readiness", return_value=self.readiness))

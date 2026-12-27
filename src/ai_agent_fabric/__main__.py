@@ -197,6 +197,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     handoff.add_argument("--previewed-at", type=int, help="Copy previewed_at from the exact transfer preview")
     handoff.add_argument("--decision", choices=("approve", "deny"))
     handoff.add_argument("--decision-reference", help="Actual unique chat/message reference for the explicit decision")
+    handoff.add_argument("--source-client-verification", help="For an unset legacy source client, JSON object with verified client and exact evidence reference")
     handoff.add_argument("--source-quiescent", action="store_true", help="Attest work stopped, in-flight actions reconciled and restart prevented through transfer")
     handoff.add_argument("--destination-verified", action="store_true", help="Attest the destination ID was verified in a real fresh visible session")
     handoff.add_argument("--home", type=Path, default=default_fabric_home())
@@ -787,18 +788,19 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "transfer":
         binding = require_bound_project(args.target, args.home)
-        if len(binding["clients"]) != 2 or args.to_client not in binding["clients"]:
-            parser.error("Socrates transfer requires a project bound to both Codex and Copilot")
+        if args.to_client not in binding["clients"]:
+            parser.error("Socrates transfer destination client is not bound to this project")
         transfer_args = (args.target.resolve(), args.session, args.from_thread_id, args.to_thread_id, args.to_client)
         try:
+            source_client_verification = json.loads(args.source_client_verification) if args.source_client_verification else None
             decision_args = {key: getattr(args, key) for key in ("reviewed_preview_sha256", "previewed_at",
                              "decision", "decision_reference", "source_quiescent", "destination_verified")}
             if any(value is not None and value is not False for value in decision_args.values()):
                 if not args.apply:
                     parser.error("Transfer decision flags require --apply")
-                result = transfer_socrates_chat(*transfer_args, **decision_args)
+                result = transfer_socrates_chat(*transfer_args, source_client_verification=source_client_verification, **decision_args)
             else:
-                result = transfer_socrates_chat(*transfer_args)
+                result = transfer_socrates_chat(*transfer_args, source_client_verification=source_client_verification)
             if args.apply and not result["transferred"]:
                 if not sys.stdin.isatty() or not sys.stdout.isatty():
                     parser.error("Socrates transfer --apply requires an interactive owner confirmation")
@@ -809,7 +811,8 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
                 )
                 if input(prompt).strip() != "yes":
                     parser.error("Socrates transfer was not confirmed")
-                result = transfer_socrates_chat(*transfer_args, expected=result)
+                result = transfer_socrates_chat(*transfer_args, expected=result,
+                                                source_client_verification=source_client_verification)
         except (OSError, ValueError, sqlite3.Error, EOFError) as error:
             parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
