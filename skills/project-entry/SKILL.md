@@ -17,6 +17,53 @@ python -I -S -B .agent-fabric/runtime/bin/ai-agent-fabric.py work <project-root>
 For an explicit New Product request, load the pinned `skills/new-product/SKILL.md`
 from the release in the returned context and follow its discovery entry.
 
+## Project Root host routing
+
+After creating a task package with `start --apply`, Root must route the task
+before handing it to a Socrates chat. Run `root-chat request` for the exact task
+and selected bound client, perform the returned host operation through the
+supported client tools below, and pass each exact JSON request/result pair to
+`root-chat result`. Continue only while the result requests the next host step.
+Stop and report `unsupported` or `ambiguous` without creating a replacement
+Root. Do not report delivery until the final host readback acknowledges the
+exact task in the verified Root thread. The same process applies when a restored
+task must be handed back through Root.
+
+The Fabric launcher emits a `root-chat request` and validates a `root-chat result`.
+It cannot call Desktop chat APIs itself. The current Codex host can perform the
+request with these concrete operations:
+
+1. Resolve the exact local project path using Codex `list_projects` and retain its
+   actual project ID. Do not match a project by display title.
+2. Inventory Codex `list_threads` with `mode="history"`, the actual `hostId`, and
+   `archived=false`, then repeat with `archived=true`. Follow each returned
+   `nextCursor` exactly until it is null. Filter results by the exact project ID.
+   The default recent list, a single page, or the active-only history is not a
+   complete inventory. Read every project thread by its actual ID with
+   `read_thread`. Match the exact `root_marker` supplied by Fabric, and verify
+   project membership, client, and thread identity from the host data.
+3. If the recorded thread ID is present, verify that exact thread. If several Root
+   candidates remain, or any existing candidate cannot be classified, return an
+   ambiguous result. If the saved thread cannot be read, do not create a replacement.
+4. Create with `create_thread` in the verified project only after both active and
+   archived history scans have reached `nextCursor=null`, all project threads have
+   been classified, and the inventory proves no existing Root and no unverified
+   candidate.
+   Include the supplied marker in the creation prompt, then read the new thread back.
+5. Send the exact task to the verified thread with `send_message_to_thread`, then
+   use `read_thread` to confirm that the task reached the thread and was acknowledged.
+   Return the exact request, project, client, task, thread, identity-verification,
+   and receipt fields required by `root-chat result`.
+
+Never select a Root by title or recency. A marker-only search is insufficient to
+prove absence because a legacy Root may not contain the marker. If either history
+scan is unavailable, pagination is incomplete, or any project thread cannot be
+classified, return ambiguous or unsupported and do not create. In this host
+session, equivalent project-scoped list/create/read/send
+operations are not verified for Copilot or Claude. Return unsupported for those
+clients unless a documented client adapter is available. The pinned runtime must
+not claim that it can invoke any host API.
+
 Read the returned pinned contracts. In either Codex or Copilot Root, pass
 `--request-client <actual-client>` to `start` and `restore`.
 Pass `--client <bound-client>` only for an explicit owner override. Check the

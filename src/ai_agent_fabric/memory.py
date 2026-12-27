@@ -9,7 +9,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from .identifiers import is_safe_identifier
+from .identifiers import is_safe_identifier, require_task_id
 
 from .project_state import state_path
 from .release_journal import capture_completion, output_baseline, verify_outputs
@@ -18,7 +18,7 @@ from .task_specs import _artifact_digests, _research_baseline_sha256, archived_p
 
 SECRET_FIELD_MARKERS = {"token", "password", "secret", "apikey", "authorization", "credential", "privatekey"}
 CANONICAL_AGENTS = {"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance", "design"}
-MEMORY_SCHEMA_VERSION = 18
+MEMORY_SCHEMA_VERSION = 19
 SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 SAFE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 SECRET_VALUE_PATTERNS = (
@@ -192,6 +192,18 @@ CREATE TABLE IF NOT EXISTS delivery_drivers (
   exhausted INTEGER NOT NULL DEFAULT 0 CHECK(exhausted IN (0,1)),
   stop_json TEXT
 );
+CREATE TABLE IF NOT EXISTS project_root_chats (
+  client TEXT PRIMARY KEY CHECK(client IN ('codex', 'copilot', 'claude')),
+  project_ref TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  verification_ref TEXT NOT NULL,
+  last_task_id TEXT NOT NULL,
+  receipt_ref TEXT NOT NULL,
+  verified_at TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -307,6 +319,87 @@ def initialize(project_root: Path) -> Path:
     return database_path(project_root)
 
 
+ROOT_CHAT_CLIENTS = {"codex", "copilot", "claude"}
+
+
+def get_project_root_chat(project_root: Path, client: str) -> dict[str, str] | None:
+    """Read one verified, project-local Root identity without consulting chat titles."""
+    if not isinstance(client, str) or client not in ROOT_CHAT_CLIENTS:
+        raise ValueError("Unsupported project Root client")
+    root = project_root.resolve()
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        row = connection.execute(
+            "SELECT client, project_ref, thread_id, verification_ref, last_task_id, receipt_ref, verified_at, received_at, created_at, updated_at "
+            "FROM project_root_chats WHERE client=?", (client,),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        if result["project_ref"] != str(root):
+            raise ValueError("Project Root identity belongs to a different local project path")
+        return result
+    finally:
+        connection.close()
+
+
+def record_project_root_chat(
+    project_root: Path,
+    client: str,
+    thread_id: str,
+    verification_ref: str,
+    task_id: str,
+    receipt_ref: str,
+    *,
+    verified_at: str | None = None,
+    received_at: str | None = None,
+) -> dict[str, str]:
+    """Persist a Root identity only after host identity and task receipt readback."""
+    if not isinstance(client, str) or client not in ROOT_CHAT_CLIENTS:
+        raise ValueError("Unsupported project Root client")
+    stable_task_id = require_task_id(task_id)
+    for field, value in (("thread_id", thread_id), ("verification_ref", verification_ref), ("receipt_ref", receipt_ref)):
+        if not isinstance(value, str) or not value.strip() or len(value) > 512 or any(ord(character) < 32 for character in value):
+            raise ValueError(f"Invalid project Root {field}")
+    root = project_root.resolve()
+    verified_timestamp = _root_chat_timestamp(verified_at)
+    received_timestamp = _root_chat_timestamp(received_at)
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT project_ref, thread_id FROM project_root_chats WHERE client=?", (client,),
+            ).fetchone()
+            if existing is not None and (existing["project_ref"] != str(root) or existing["thread_id"] != thread_id):
+                raise ValueError("A different project Root is already recorded for this client")
+            connection.execute(
+                "INSERT INTO project_root_chats(client, project_ref, thread_id, verification_ref, last_task_id, receipt_ref, verified_at, received_at) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(client) DO UPDATE SET "
+                "verification_ref=excluded.verification_ref, last_task_id=excluded.last_task_id, "
+                "receipt_ref=excluded.receipt_ref, verified_at=excluded.verified_at, received_at=excluded.received_at, "
+                "updated_at=CURRENT_TIMESTAMP",
+                (client, str(root), thread_id, verification_ref, stable_task_id, receipt_ref,
+                 verified_timestamp, received_timestamp),
+            )
+        result = get_project_root_chat(root, client)
+        if result is None:
+            raise ValueError("Project Root identity was not persisted")
+        return result
+    finally:
+        connection.close()
+
+
+def _root_chat_timestamp(value: str | None) -> str:
+    if value is None:
+        return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if not isinstance(value, str) or not value.strip() or len(value) > 64 or any(ord(character) < 32 for character in value):
+        raise ValueError("Invalid project Root timestamp")
+    return value
+
+
 def _migrate_task_lifecycle_states(connection: sqlite3.Connection) -> None:
     """Expand lifecycle states and resume legacy internal successors safely."""
     connection.execute("ALTER TABLE task_lifecycles RENAME TO task_lifecycles_legacy")
@@ -394,7 +487,8 @@ def _require_current_schema_connection(connection: sqlite3.Connection) -> None:
     tables = {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     required_tables = {"sessions", "records", "delegation_requests", "result_outbox", "guard_failures", "guard_incidents_v16", "guard_outcomes", "task_lifecycles", "task_steps", "guard_trace_outbox", "socrates_chats",
                        "project_journal", "journal_output_baselines", "journal_contribution_proofs",
-                       "delivery_attempts", "delivery_reports", "delivery_enrollments", "delivery_authority_events", "delivery_drivers"}
+                       "delivery_attempts", "delivery_reports", "delivery_enrollments", "delivery_authority_events", "delivery_drivers",
+                       "project_root_chats"}
     if not required_tables.issubset(tables):
         raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
     result_columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
@@ -548,13 +642,15 @@ def transfer_socrates_chat(
     reviewed_preview_sha256: str | None = None, previewed_at: int | None = None,
     decision: str | None = None, decision_reference: str | None = None,
     source_quiescent: bool = False, destination_verified: bool = False,
+    source_client_verification: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Preview or record an operator-confirmed handoff without advancing the workflow."""
     if not all(_safe_identifier(value) for value in (session_id, old_thread_id, new_thread_id)):
         raise ValueError("Socrates handoff identifiers must be safe")
-    if old_thread_id == new_thread_id or new_client not in {"codex", "copilot"}:
+    if old_thread_id == new_thread_id or not isinstance(new_client, str) or new_client not in {"codex", "copilot"}:
         raise ValueError("Socrates handoff requires a different chat and a supported client")
-    _reject_secret_fields({"old_thread_id": old_thread_id, "new_thread_id": new_thread_id})
+    _reject_secret_fields({"old_thread_id": old_thread_id, "new_thread_id": new_thread_id,
+                           "source_client_verification": source_client_verification})
     attested = (any(value is not None for value in (reviewed_preview_sha256, previewed_at, decision, decision_reference))
                 or source_quiescent or destination_verified)
     if attested:
@@ -579,6 +675,33 @@ def transfer_socrates_chat(
             owner = connection.execute(
                 "SELECT client FROM socrates_chats WHERE session_id=?", (session_id,),
             ).fetchone()
+            from . import distribution
+            binding_path = state_path(project_root, "fabric-binding.json")
+            binding = distribution._load_project_binding(binding_path)
+            bound_clients = set(distribution.binding_clients(binding))
+            if new_client not in bound_clients:
+                raise ValueError("Transfer destination client is not bound to this project")
+            if owner["client"] is not None and owner["client"] not in bound_clients:
+                raise ValueError("Saved source client is not bound to this project")
+            if source_client_verification is not None:
+                if (
+                    not isinstance(source_client_verification, dict)
+                    or set(source_client_verification) != {"client", "reference"}
+                    or not isinstance(source_client_verification.get("client"), str)
+                    or source_client_verification.get("client") not in {"codex", "copilot"}
+                    or not isinstance(source_client_verification.get("reference"), str)
+                    or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/#-]{0,255}", source_client_verification["reference"])
+                ):
+                    raise ValueError("Source-client verification requires a supported client and an exact short reference")
+            if owner["client"] is None:
+                if len(bound_clients) != 1:
+                    raise ValueError("Legacy source-client verification is supported only in a single-client project binding")
+                if (source_client_verification is None
+                        or source_client_verification["client"] != new_client):
+                    raise ValueError("Legacy source client must be explicitly verified as the destination client")
+            elif (source_client_verification is not None
+                  and source_client_verification["client"] != owner["client"]):
+                raise ValueError("Source-client verification conflicts with the saved source client")
             lifecycle = connection.execute(
                 "SELECT status, next_action FROM task_lifecycles WHERE session_id=?", (session_id,),
             ).fetchone()
@@ -595,8 +718,8 @@ def transfer_socrates_chat(
                     raise ValueError("Destination chat previously owned this task; open a fresh session")
                 if attested and evidence.get("decision_reference") == decision_reference:
                     raise ValueError("Transfer decision reference has already been used")
-            if attested and owner["client"] not in {"codex", "copilot"}:
-                raise ValueError("Attested transfer requires a saved Codex or Copilot source client")
+            if attested and owner["client"] not in {"codex", "copilot"} and source_client_verification is None:
+                raise ValueError("Attested transfer requires verified source-client ownership")
             now = int(datetime.now(timezone.utc).timestamp())
             issued = (expected.get("previewed_at") if expected is not None else previewed_at) if confirmed else now
             if type(issued) is not int or not 0 <= now - issued < 15 * 60:
@@ -624,6 +747,8 @@ def transfer_socrates_chat(
                 "artifacts": artifacts,
                 "work_sha256": hashlib.sha256(json.dumps(work, ensure_ascii=False).encode()).hexdigest(),
                 "session_id": session_id, "old_thread_id": old_thread_id, "old_client": owner["client"],
+                "verified_old_client": owner["client"] or (source_client_verification or {}).get("client"),
+                "source_client_verification": source_client_verification,
                 "thread_id": new_thread_id, "client": new_client, "next_action": lifecycle["next_action"],
                 "status": lifecycle["status"],
             }
@@ -1585,14 +1710,66 @@ def _claim_record_matches(record: sqlite3.Row, session_id: str, client: str, thr
         return False
     if record["kind"] == "socrates-chat-claimed":
         return set(evidence) == {"client", "thread_id"}
-    if not (
-        set(evidence) == {"session_id", "old_thread_id", "old_client", "thread_id", "client", "next_action", "status"}
-        and evidence["session_id"] == session_id
-        and client in ("codex", "copilot")
-        and _safe_identifier(evidence["old_thread_id"])
-        and evidence["old_thread_id"] != thread_id
-        and evidence["old_client"] in (None, "codex", "copilot", "claude")
+    base_fields = {"session_id", "old_thread_id", "old_client", "thread_id", "client", "next_action", "status"}
+    envelope_fields = {"project_root", "previewed_at", "artifacts", "work_sha256", "preview_sha256"}
+    legacy_fields = base_fields | envelope_fields
+    verified_fields = legacy_fields | {"verified_old_client", "source_client_verification"}
+    attestation_fields = {"decision_reference", "approval_method", "source_quiescent", "destination_verified"}
+    allowed_fields = (legacy_fields, verified_fields, legacy_fields | attestation_fields, verified_fields | attestation_fields)
+    if (
+        set(evidence) not in allowed_fields
+        or evidence["session_id"] != session_id
+        or client not in ("codex", "copilot")
+        or not _safe_identifier(evidence["old_thread_id"])
+        or evidence["old_thread_id"] == thread_id
+        or evidence["old_client"] not in (None, "codex", "copilot", "claude")
+        or not isinstance(evidence["project_root"], str)
+        or type(evidence["previewed_at"]) is not int
+        or not isinstance(evidence["artifacts"], dict)
+        or not isinstance(evidence["work_sha256"], str)
+        or not re.fullmatch(r"[a-f0-9]{64}", evidence["work_sha256"])
+        or not isinstance(evidence["preview_sha256"], str)
+        or not re.fullmatch(r"[a-f0-9]{64}", evidence["preview_sha256"])
     ):
+        return False
+    has_verified_fields = "verified_old_client" in evidence
+    if has_verified_fields:
+        verified_old_client = evidence["verified_old_client"]
+        source_verification = evidence["source_client_verification"]
+        if (not isinstance(verified_old_client, str) or verified_old_client not in ("codex", "copilot")
+                or (evidence["old_client"] is not None and verified_old_client != evidence["old_client"])):
+            return False
+        if evidence["old_client"] is None:
+            if (not isinstance(source_verification, dict)
+                    or set(source_verification) != {"client", "reference"}
+                    or source_verification.get("client") != verified_old_client
+                    or not isinstance(source_verification.get("reference"), str)
+                    or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/#-]{0,255}", source_verification["reference"])):
+                return False
+        elif source_verification is not None:
+            if (not isinstance(source_verification, dict)
+                    or set(source_verification) != {"client", "reference"}
+                    or source_verification.get("client") != verified_old_client
+                    or not isinstance(source_verification.get("reference"), str)
+                    or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/#-]{0,255}", source_verification["reference"])):
+                return False
+    if "decision_reference" in evidence and (
+        evidence["approval_method"] != "operator-attested-chat"
+        or evidence["source_quiescent"] is not True
+        or evidence["destination_verified"] is not True
+        or not isinstance(evidence["decision_reference"], str)
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/#-]{0,255}", evidence["decision_reference"])
+    ):
+        return False
+    preview_payload = {
+        key: value for key, value in evidence.items()
+        if key not in {"preview_sha256", *attestation_fields}
+    }
+    try:
+        computed_preview = hashlib.sha256(json.dumps(preview_payload, sort_keys=True).encode()).hexdigest()
+    except (TypeError, ValueError, RecursionError):
+        return False
+    if computed_preview != evidence["preview_sha256"]:
         return False
     # The transfer captures a historical lifecycle pair, not the current phase.
     status, action = evidence["status"], evidence["next_action"]

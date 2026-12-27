@@ -16,7 +16,7 @@ from unittest import mock
 
 from ai_agent_fabric.__main__ import main
 from ai_agent_fabric.distribution import install_release, onboard_project
-from ai_agent_fabric.entrypoints import archive_completed_task, observe_tasks, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
+from ai_agent_fabric.entrypoints import archive_completed_task, observe_tasks, recover_task_metadata, recover_unicode_package, restore_picker, restore_task, start_preview, start_task, work_router
 from ai_agent_fabric.harness import flush_guard_traces, record_checkpoint
 from ai_agent_fabric.memory import MEMORY_SCHEMA_VERSION, acknowledge_result, attest_new_product_mvp_approval, claim_socrates_chat, initialize, migrate_connection, mark_request_dispatched, pending_requests, record, submit_request, submit_result
 from ai_agent_fabric.project_update import _exclusive_memory, _memory_logical_digest, _memory_state
@@ -50,6 +50,50 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
         self.assertEqual(first["status"], "ok")
         self.assertEqual(first["lifecycle"]["continuation"]["kind"], kind)
         self.assertEqual(database.read_bytes(), before)
+
+    def test_missing_metadata_recovery_preserves_memory_and_claim(self) -> None:
+        started = start_task(self.project, "Recover metadata", "planned")
+        task_id = started["task_id"]
+        package = Path(started["package"])
+        claim_socrates_chat(self.project, task_id, "existing-chat-id")
+        (package / "task.json").unlink()
+        database = self.project / ".agent-fabric/memory.db"
+        before = database.read_bytes()
+        owner_values = {"tracker": {"provider": "none", "reference": None, "url": None}}
+        preview = recover_task_metadata(self.project, task_id, owner_values=owner_values)
+        self.assertTrue(preview["ready"])
+        self.assertNotIn("existing-chat-id", json.dumps(preview))
+        applied = recover_task_metadata(
+            self.project, task_id, owner_values=owner_values, apply=True,
+            reviewed_preview_sha256=preview["preview_sha256"],
+        )
+        self.assertTrue(applied["created"])
+        self.assertEqual(database.read_bytes(), before)
+        restored = restore_task(self.project, task_id)
+        self.assertEqual(restored["memory"]["socrates_chat"]["thread_id"], "existing-chat-id")
+
+    def test_recovery_cli_reports_malformed_owner_json_as_argument_error(self) -> None:
+        started = start_task(self.project, "CLI recovery", "small-bug")
+        stderr = io.StringIO()
+        arguments = [
+            "ai-agent-fabric", "spec", "recover-metadata", str(self.project), started["task_id"],
+            "--home", str(self.home), "--owner-values", "{malformed", "--json",
+        ]
+        with redirect_stderr(stderr), mock.patch.object(sys, "argv", arguments):
+            with self.assertRaises(SystemExit):
+                main()
+        self.assertIn("Invalid --owner-values JSON", stderr.getvalue())
+
+    def test_recovery_cli_reports_recovery_failure_as_argument_error(self) -> None:
+        stderr = io.StringIO()
+        arguments = [
+            "ai-agent-fabric", "spec", "recover-metadata", str(self.project), "missing-task",
+            "--home", str(self.home), "--json",
+        ]
+        with redirect_stderr(stderr), mock.patch.object(sys, "argv", arguments):
+            with self.assertRaises(SystemExit):
+                main()
+        self.assertIn("Task package does not exist", stderr.getvalue())
 
     def test_observe_reads_multiple_tasks_and_isolates_errors_without_writes(self) -> None:
         start_task(self.project, "One task", "planned")

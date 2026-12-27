@@ -18,7 +18,7 @@ from .task_specs import approve_planned_task, approval_preview, archive_task, at
 from .harness import close_retrospective, flush_guard_traces, health_report, record_checkpoint, resume_snapshot, retrospective_input
 from .maintenance import apply_candidate, candidate_digest, inspect_operation, preview_candidate, parse_candidate, _safe_path
 from .socrates import coordinate_pending, delivery_control, delivery_phase, diagnose
-from .entrypoints import archive_completed_task, follow_observations, observe_tasks, recover_unicode_package, restore_picker, restore_task, root_client_selection, start_preview, start_task, work_router
+from .entrypoints import archive_completed_task, follow_observations, observe_tasks, prepare_project_root_route, process_project_root_host_result, recover_unicode_package, recover_task_metadata, restore_picker, restore_task, root_client_selection, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
 from .memory import guard_retry_abandon, socrates_write_scope, transfer_socrates_chat
 from .socrates import record_guard_failure, record_guard_retry_success, record_harness_signal, resolve_guard, transition_step
@@ -130,6 +130,21 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     memory_restore.add_argument("--session", required=True)
     memory_restore.add_argument("--home", type=Path, default=default_fabric_home())
     memory_restore.add_argument("--json", action="store_true")
+    root_chat = sub.add_parser("root-chat", help="Prepare or accept a structured host request for a verified project Root chat")
+    root_chat_sub = root_chat.add_subparsers(dest="root_chat_command", required=True)
+    root_chat_request = root_chat_sub.add_parser("request", help="Prepare an exact-identity lookup for one project Root")
+    root_chat_request.add_argument("target", type=Path)
+    root_chat_request.add_argument("task_id")
+    root_chat_request.add_argument("--title", required=True)
+    root_chat_request.add_argument("--client", required=True, choices=("codex", "copilot", "claude"))
+    root_chat_request.add_argument("--home", type=Path, default=default_fabric_home())
+    root_chat_request.add_argument("--json", action="store_true")
+    root_chat_result = root_chat_sub.add_parser("result", help="Validate a host result and continue Root routing only on verified evidence")
+    root_chat_result.add_argument("target", type=Path)
+    root_chat_result.add_argument("--request", required=True, help="JSON host request returned by root-chat request")
+    root_chat_result.add_argument("--result", required=True, help="Structured JSON result from the selected host")
+    root_chat_result.add_argument("--home", type=Path, default=default_fabric_home())
+    root_chat_result.add_argument("--json", action="store_true")
     guard = sub.add_parser("guards", help="Record and process concrete project-local Guard failures")
     guard_sub = guard.add_subparsers(dest="guard_command", required=True)
     guard_failure = guard_sub.add_parser("failure", help="Record one Guard failure and its declared policy outcome", description="Requires a claimed task, a concrete failure and an existing project-local evidence artifact. Records the pinned Guard outcome; it never retries the action.", epilog="Example: ai-agent-fabric guards failure /path/to/project --session my-task --idempotency-key failure-1 --incident-id incident-1 --guard command --artifact docs/specs/active/my-task/evidence/failure.md --json. Next: follow the returned retry, block or escalation.")
@@ -182,6 +197,7 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     handoff.add_argument("--previewed-at", type=int, help="Copy previewed_at from the exact transfer preview")
     handoff.add_argument("--decision", choices=("approve", "deny"))
     handoff.add_argument("--decision-reference", help="Actual unique chat/message reference for the explicit decision")
+    handoff.add_argument("--source-client-verification", help="For an unset legacy source client, JSON object with verified client and exact evidence reference")
     handoff.add_argument("--source-quiescent", action="store_true", help="Attest work stopped, in-flight actions reconciled and restart prevented through transfer")
     handoff.add_argument("--destination-verified", action="store_true", help="Attest the destination ID was verified in a real fresh visible session")
     handoff.add_argument("--home", type=Path, default=default_fabric_home())
@@ -273,6 +289,14 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     spec_validate = spec_sub.add_parser("validate")
     spec_validate.add_argument("target", type=Path)
     spec_validate.add_argument("task_id")
+    spec_recover = spec_sub.add_parser("recover-metadata", help="Preview or apply evidence-based recovery of a missing task.json")
+    spec_recover.add_argument("target", type=Path)
+    spec_recover.add_argument("task_id")
+    spec_recover.add_argument("--home", type=Path, default=default_fabric_home())
+    spec_recover.add_argument("--owner-values", help="JSON object supplying values only where evidence is unknown")
+    spec_recover.add_argument("--apply", action="store_true")
+    spec_recover.add_argument("--reviewed-preview-sha256")
+    spec_recover.add_argument("--json", action="store_true")
     spec_readiness = spec_sub.add_parser("readiness", help="Read whether a task package satisfies its implementation gate")
     spec_readiness.add_argument("target", type=Path)
     spec_readiness.add_argument("task_id")
@@ -700,6 +724,26 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         require_bound_project(args.target, args.home)
         snapshot = restore_memory(args.target.resolve(), args.session)
         print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else snapshot)
+    elif args.command == "root-chat" and args.root_chat_command == "request":
+        binding = require_bound_project(args.target, args.home)
+        if args.client not in binding["clients"]:
+            parser.error(f"Client is not bound to this project: {args.client}")
+        try:
+            result = prepare_project_root_route(args.target, args.task_id, args.title, args.client)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "root-chat" and args.root_chat_command == "result":
+        try:
+            binding = require_bound_project(args.target, args.home)
+            host_request = json.loads(args.request)
+            host_result = json.loads(args.result)
+            if not isinstance(host_request, dict) or host_request.get("client") not in binding["clients"]:
+                parser.error("Root host request client is not bound to this project")
+            result = process_project_root_host_result(args.target, host_request, host_result)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "guards" and args.guard_command == "failure":
         result = record_guard_failure(
             args.target.resolve(),
@@ -744,18 +788,19 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "socrates" and args.socrates_command == "transfer":
         binding = require_bound_project(args.target, args.home)
-        if len(binding["clients"]) != 2 or args.to_client not in binding["clients"]:
-            parser.error("Socrates transfer requires a project bound to both Codex and Copilot")
+        if args.to_client not in binding["clients"]:
+            parser.error("Socrates transfer destination client is not bound to this project")
         transfer_args = (args.target.resolve(), args.session, args.from_thread_id, args.to_thread_id, args.to_client)
         try:
+            source_client_verification = json.loads(args.source_client_verification) if args.source_client_verification else None
             decision_args = {key: getattr(args, key) for key in ("reviewed_preview_sha256", "previewed_at",
                              "decision", "decision_reference", "source_quiescent", "destination_verified")}
             if any(value is not None and value is not False for value in decision_args.values()):
                 if not args.apply:
                     parser.error("Transfer decision flags require --apply")
-                result = transfer_socrates_chat(*transfer_args, **decision_args)
+                result = transfer_socrates_chat(*transfer_args, source_client_verification=source_client_verification, **decision_args)
             else:
-                result = transfer_socrates_chat(*transfer_args)
+                result = transfer_socrates_chat(*transfer_args, source_client_verification=source_client_verification)
             if args.apply and not result["transferred"]:
                 if not sys.stdin.isatty() or not sys.stdout.isatty():
                     parser.error("Socrates transfer --apply requires an interactive owner confirmation")
@@ -766,7 +811,8 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
                 )
                 if input(prompt).strip() != "yes":
                     parser.error("Socrates transfer was not confirmed")
-                result = transfer_socrates_chat(*transfer_args, expected=result)
+                result = transfer_socrates_chat(*transfer_args, expected=result,
+                                                source_client_verification=source_client_verification)
         except (OSError, ValueError, sqlite3.Error, EOFError) as error:
             parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
@@ -842,6 +888,20 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         if errors:
             parser.error("; ".join(errors))
         print("Task package is valid.")
+    elif args.command == "spec" and args.spec_command == "recover-metadata":
+        try:
+            require_bound_project(args.target, args.home)
+            try:
+                owner_values = json.loads(args.owner_values) if args.owner_values else None
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid --owner-values JSON: {error.msg}") from error
+            result = recover_task_metadata(
+                args.target, args.task_id, owner_values=owner_values, apply=args.apply,
+                reviewed_preview_sha256=args.reviewed_preview_sha256,
+            )
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "spec" and args.spec_command == "readiness":
         result = implementation_readiness(args.target, args.task_id)
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)

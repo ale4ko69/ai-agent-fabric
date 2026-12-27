@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
+import re
 import shutil
+import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
@@ -136,6 +139,478 @@ def _task_metadata(task_id: str, title: str, work_class: str) -> str:
         ensure_ascii=False,
         indent=2,
     ) + "\n"
+
+
+def preview_missing_task_metadata(
+    project_root: Path,
+    task_id: str,
+    *,
+    memory_evidence: dict[str, object] | None = None,
+    owner_values: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Build a read-only, provenance-bound proposal for one absent task.json."""
+    root = project_root.resolve()
+    stable_id = require_task_id(task_id)
+    active_package = package_path(root, stable_id)
+    archived_package = archived_package_path(root, stable_id)
+    packages = [
+        ("active", active_package),
+        ("archived", archived_package),
+    ]
+    packages = [(state, package) for state, package in packages if package.is_dir()]
+    if not packages:
+        raise FileNotFoundError(f"Task package does not exist: {active_package}")
+    for _, package in packages:
+        metadata_path = package / "task.json"
+        try:
+            metadata_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(f"task.json already exists and will not be replaced: {metadata_path}")
+
+    owner = {} if owner_values is None else owner_values
+    owner_fields = {"title", "work_class", "tracker", "workflow"}
+    if not isinstance(owner, dict) or set(owner) - owner_fields:
+        raise ValueError("Owner-supplied recovery values may include only title, work_class, tracker, and workflow")
+
+    candidates: dict[str, list[dict[str, object]]] = {field: [] for field in TASK_METADATA_FIELDS}
+    sources: list[dict[str, object]] = []
+    conflicts: list[dict[str, object]] = []
+    incomplete_sources: list[dict[str, object]] = []
+
+    def add_candidate(field: str, value: object, source: dict[str, object]) -> None:
+        candidates[field].append({"value": value, "source": source})
+
+    def note_file_source(package: Path, relative: str, kind: str) -> tuple[bytes, dict[str, object]] | None:
+        path = package / relative
+        source_base = {
+            "kind": kind,
+            "path": f"{package.relative_to(root).as_posix()}/{relative}",
+        }
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            sources.append({**source_base, "status": "missing"})
+            return None
+        except OSError as error:
+            item = {**source_base, "status": "unreadable", "reason": error.strerror or str(error)}
+            sources.append(item)
+            incomplete_sources.append(item)
+            return None
+        try:
+            resolved = _package_file(package, relative)
+        except (OSError, ValueError) as error:
+            item = {**source_base, "status": "unsafe-or-unreadable", "reason": str(error)}
+            sources.append(item)
+            incomplete_sources.append(item)
+            return None
+        try:
+            raw = resolved.read_bytes()
+        except OSError as error:
+            item = {**source_base, "status": "unreadable", "reason": error.strerror or str(error)}
+            sources.append(item)
+            incomplete_sources.append(item)
+            return None
+        source = {
+            **source_base,
+            "status": "readable",
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        sources.append(source)
+        return raw, source
+
+    add_candidate("schema_version", 1, {"kind": "task-metadata-schema", "value": 1})
+    add_candidate("id", stable_id, {"kind": "package-directory", "path": f"{task_root(root).relative_to(root).as_posix()}/active/{stable_id}"})
+    package_states = [state for state, _ in packages]
+    for state, package in packages:
+        add_candidate("status", state, {"kind": "package-location", "path": package.relative_to(root).as_posix()})
+    for state, package in packages:
+        for relative in ("tasks.md", "spec.md"):
+            item = note_file_source(package, relative, "task-document")
+            if item is None:
+                continue
+            raw, source = item
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                item = {**source, "status": "invalid-utf8", "inspection_complete": False}
+                sources.append(item)
+                incomplete_sources.append(item)
+                continue
+            if relative == "tasks.md":
+                heading = re.search(r"(?m)^#\s+Tasks\s+—\s+(.+?)\s*$", text)
+            else:
+                heading = re.search(r"(?m)^#\s+(.+?)\s*$", text)
+            if heading and heading.group(1).strip():
+                add_candidate("title", heading.group(1).strip(), source)
+
+        planned_artifacts = []
+        for relative in ("spec.md", "research.md", "plan.md", "kepler.md", "kepler.json", "approval.json"):
+            item = note_file_source(package, relative, "task-artifact")
+            if item is not None:
+                planned_artifacts.append(item[1])
+        if planned_artifacts:
+            for source in planned_artifacts:
+                add_candidate("work_class", "planned", source)
+
+        for relative in ("kepler.json", "approval.json"):
+            item = note_file_source(package, relative, "workflow-artifact")
+            if item is None:
+                continue
+            raw, source = item
+            try:
+                value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_mvp_fields)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                item = {**source, "status": "invalid-json", "inspection_complete": False}
+                sources.append(item)
+                incomplete_sources.append(item)
+                continue
+            if not isinstance(value, dict):
+                item = {**source, "status": "invalid-object", "inspection_complete": False}
+                sources.append(item)
+                incomplete_sources.append(item)
+                continue
+            spec_revision = value.get("spec_revision")
+            plan_revision = value.get("plan_revision")
+            if type(spec_revision) is int and spec_revision >= 1 and type(plan_revision) is int and plan_revision >= 1:
+                add_candidate("workflow", {
+                    "schema_version": 1,
+                    "spec_revision": spec_revision,
+                    "plan_revision": plan_revision,
+                }, source)
+            else:
+                item = {**source, "status": "missing-or-invalid-revisions", "inspection_complete": False}
+                sources.append(item)
+                incomplete_sources.append(item)
+
+    if memory_evidence is not None:
+        memory_bytes = _canonical_json_bytes(memory_evidence)
+        memory_source = {"kind": "project-task-memory", "sha256": hashlib.sha256(memory_bytes).hexdigest()}
+        if memory_evidence.get("status") == "unavailable":
+            item = {**memory_source, "status": "unavailable", "inspection_complete": False}
+            sources.append(item)
+            incomplete_sources.append(item)
+        elif memory_evidence.get("status") == "missing":
+            sources.append({**memory_source, "status": "missing", "inspection_complete": True})
+        elif memory_evidence.get("status") == "task-session-not-found":
+            sources.append({**memory_source, "status": "task-session-not-found", "inspection_complete": True})
+        else:
+            sources.append({**memory_source, "status": "inspected", "inspection_complete": True})
+        title = memory_evidence.get("title")
+        if isinstance(title, str) and title.strip():
+            add_candidate("title", title.strip(), memory_source)
+        step_ids = memory_evidence.get("step_ids")
+        if isinstance(step_ids, list) and all(isinstance(item, str) for item in step_ids):
+            observed = set(step_ids)
+            for work_class, steps in WORKFLOW_STEPS.items():
+                if observed == set(steps):
+                    add_candidate("work_class", work_class, memory_source)
+
+    git_sources, git_conflicts = _git_task_metadata_evidence(root, packages, stable_id)
+    sources.extend(git_sources)
+    conflicts.extend(git_conflicts)
+    incomplete_sources.extend(source for source in git_sources if source.get("inspection_complete") is False)
+    for source in git_sources:
+        metadata = source.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        for field in TASK_METADATA_FIELDS:
+            if field in metadata:
+                add_candidate(field, metadata[field], source)
+
+    for field, value in owner.items():
+        if not _valid_metadata_field(field, value, stable_id):
+            raise ValueError(f"Invalid owner-supplied task metadata field: {field}")
+        add_candidate(field, value, {"kind": "owner-supplied"})
+
+    proposed: dict[str, object] = {}
+    unknown: list[str] = []
+    for field in ("schema_version", "id", "title", "work_class", "status", "tracker", "workflow"):
+        field_candidates = candidates[field]
+        distinct: dict[bytes, dict[str, object]] = {}
+        for candidate in field_candidates:
+            key = _canonical_json_bytes(candidate["value"])
+            distinct.setdefault(key, candidate)
+        if len(distinct) > 1:
+            conflicts.append({"field": field, "values": list(field_candidates)})
+            proposed[field] = None
+        elif not distinct:
+            unknown.append(field)
+            proposed[field] = None
+        else:
+            proposed[field] = next(iter(distinct.values()))["value"]
+
+    conflict_fields = {item.get("field") for item in conflicts}
+    inspection_complete = not incomplete_sources
+    ready = inspection_complete and not unknown and not conflicts and all(
+        _valid_metadata_field(field, value, stable_id) for field, value in proposed.items()
+    )
+    preview: dict[str, object] = {
+        "task_id": stable_id,
+        "package_states": package_states,
+        "metadata_state": "missing",
+        "proposed_metadata": proposed,
+        "field_evidence": candidates,
+        "unknown_fields": unknown,
+        "conflicts": conflicts,
+        "conflict_fields": sorted(field for field in conflict_fields if isinstance(field, str)),
+        "sources": sources,
+        "incomplete_sources": incomplete_sources,
+        "inspection_complete": inspection_complete,
+        "owner_values": owner,
+        "ready": ready,
+    }
+    preview["preview_sha256"] = hashlib.sha256(_canonical_json_bytes(preview)).hexdigest()
+    return preview
+
+
+def apply_missing_task_metadata(
+    project_root: Path,
+    task_id: str,
+    reviewed_preview_sha256: str,
+    *,
+    memory_evidence: dict[str, object] | None = None,
+    owner_values: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Create only the absent task.json after rechecking the exact preview."""
+    if not isinstance(reviewed_preview_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", reviewed_preview_sha256):
+        raise ValueError("A lowercase SHA-256 of the reviewed metadata preview is required")
+    preview = preview_missing_task_metadata(
+        project_root, task_id, memory_evidence=memory_evidence, owner_values=owner_values,
+    )
+    if preview["preview_sha256"] != reviewed_preview_sha256:
+        raise ValueError("Task evidence changed after metadata recovery preview; inspect a fresh preview")
+    if not preview["ready"]:
+        reasons = []
+        if not preview["inspection_complete"]:
+            reasons.append("incomplete evidence inspection")
+        if preview["unknown_fields"]:
+            reasons.append("unknown fields: " + ", ".join(str(item) for item in preview["unknown_fields"]))
+        if preview["conflicts"]:
+            reasons.append("conflicting evidence: " + ", ".join(str(item.get("field")) for item in preview["conflicts"]))
+        raise ValueError("Cannot recover task metadata with unresolved evidence (" + "; ".join(reasons) + ")")
+    root = project_root.resolve()
+    stable_id = str(preview["task_id"])
+    state = preview["package_states"][0]
+    package = package_path(root, stable_id) if state == "active" else archived_package_path(root, stable_id)
+    path = package / "task.json"
+    metadata = preview["proposed_metadata"]
+    if not isinstance(metadata, dict):
+        raise ValueError("Recovery preview did not contain task metadata")
+    content = json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        raise FileExistsError(f"task.json appeared after preview and was not replaced: {path}") from None
+    identity = os.fstat(descriptor)
+    failure: OSError | None = None
+    try:
+        remaining = memoryview(content.encode("utf-8"))
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError("write made no progress")
+            remaining = remaining[written:]
+        os.fsync(descriptor)
+    except OSError as error:
+        failure = error
+    try:
+        os.close(descriptor)
+    except OSError as error:
+        if failure is None:
+            failure = error
+    if failure is not None:
+        cleanup_error: OSError | None = None
+        try:
+            current = path.lstat()
+            if current.st_dev == identity.st_dev and current.st_ino == identity.st_ino:
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            cleanup_error = error
+        if cleanup_error is not None:
+            raise ValueError(
+                f"Metadata write failed and its partial file could not be removed: {path}"
+            ) from failure
+        raise ValueError("Unable to create missing task.json; partial output was removed") from failure
+    raw = content.encode("utf-8")
+    return {
+        "task_id": stable_id,
+        "path": path.relative_to(root).as_posix(),
+        "created": True,
+        "metadata_sha256": hashlib.sha256(raw).hexdigest(),
+        "preview_sha256": reviewed_preview_sha256,
+    }
+
+
+def _valid_metadata_field(field: str, value: object, task_id: str) -> bool:
+    if field == "schema_version":
+        return type(value) is int and value == 1
+    if field == "id":
+        return isinstance(value, str) and value == task_id
+    if field == "title":
+        return isinstance(value, str) and bool(value.strip())
+    if field == "work_class":
+        return isinstance(value, str) and value in WORK_CLASSES
+    if field == "status":
+        return isinstance(value, str) and value in {"active", "archived"}
+    if field == "tracker":
+        return (
+            isinstance(value, dict)
+            and set(value) == {"provider", "reference", "url"}
+            and isinstance(value.get("provider"), str)
+            and bool(value["provider"].strip())
+            and all(value.get(key) is None or isinstance(value[key], str) for key in ("reference", "url"))
+        )
+    if field == "workflow":
+        return (
+            isinstance(value, dict)
+            and set(value) == {"schema_version", "spec_revision", "plan_revision"}
+            and type(value.get("schema_version")) is int
+            and value["schema_version"] == 1
+            and all(type(value.get(key)) is int and value[key] >= 1 for key in ("spec_revision", "plan_revision"))
+        )
+    return False
+
+
+def _canonical_json_bytes(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _git_task_metadata_evidence(
+    root: Path,
+    packages: list[tuple[str, Path]],
+    task_id: str,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    sources: list[dict[str, object]] = []
+    conflicts: list[dict[str, object]] = []
+    try:
+        repository_result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+    except FileNotFoundError as error:
+        return [{"kind": "git-repository", "status": "unavailable", "inspection_complete": False,
+                 "reason": error.strerror or str(error)}], conflicts
+    except (OSError, subprocess.TimeoutExpired) as error:
+        status = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "error"
+        return [{"kind": "git-repository", "status": status, "inspection_complete": False,
+                 "reason": str(error)}], conflicts
+    if repository_result.returncode != 0:
+        if not _has_git_marker(root):
+            return [{"kind": "git-history", "status": "not-a-repository", "inspection_complete": True}], conflicts
+        return [{"kind": "git-repository", "status": "error", "inspection_complete": False,
+                 "reason": repository_result.stderr.strip() or "Git repository inspection failed"}], conflicts
+    try:
+        refs_result = subprocess.run(
+            ["git", "-C", str(root), "for-each-ref", "--format=%(refname)",
+             "refs/heads", "refs/remotes", "refs/tags"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        status = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "error"
+        return [{"kind": "git-ref-inventory", "status": status, "inspection_complete": False,
+                 "reason": str(error)}], conflicts
+    if refs_result.returncode != 0:
+        return [{"kind": "git-ref-inventory", "status": "error", "inspection_complete": False,
+                 "reason": refs_result.stderr.strip() or "Git ref inventory failed"}], conflicts
+    sources.append({"kind": "git-ref-inventory", "status": "complete", "inspection_complete": True,
+                    "refs": refs_result.stdout.splitlines()})
+    refs = ["HEAD", *refs_result.stdout.splitlines()]
+    seen: set[tuple[str, str]] = set()
+    for _, package in packages:
+        for reference in refs:
+            relative = (package / "task.json").relative_to(root).as_posix()
+            try:
+                log = subprocess.run(
+                    ["git", "-C", str(root), "log", "-1", "--diff-filter=ACMRT", "--format=%H", reference, "--", relative],
+                    capture_output=True, text=True, encoding="ascii", errors="replace", timeout=5, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                status = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "error"
+                sources.append({"kind": "git-history", "reference": reference, "path": relative,
+                                "status": status, "inspection_complete": False, "reason": str(error)})
+                continue
+            if log.returncode != 0:
+                sources.append({"kind": "git-history", "reference": reference, "path": relative,
+                                "status": "error", "inspection_complete": False,
+                                "reason": log.stderr.strip() or "Git history lookup failed"})
+                continue
+            if not log.stdout.strip():
+                sources.append({"kind": "git-history", "reference": reference, "path": relative,
+                                "status": "no-task-metadata", "inspection_complete": True})
+                continue
+            commit = log.stdout.strip().splitlines()[0]
+            key = (commit, relative)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                shown = subprocess.run(
+                    ["git", "-C", str(root), "show", f"{commit}:{relative}"],
+                    capture_output=True, timeout=5, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                status = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "error"
+                sources.append({"kind": "git-task-metadata", "reference": reference, "commit": commit,
+                                "path": relative, "status": status, "inspection_complete": False,
+                                "reason": str(error)})
+                continue
+            if shown.returncode != 0:
+                sources.append({"kind": "git-task-metadata", "reference": reference, "commit": commit,
+                                "path": relative, "status": "error", "inspection_complete": False,
+                                "reason": shown.stderr.decode("utf-8", errors="replace").strip() or "Git object read failed"})
+                continue
+            raw = shown.stdout
+            source: dict[str, object] = {
+                "kind": "git-task-metadata",
+                "reference": reference,
+                "commit": commit,
+                "path": relative,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+            try:
+                metadata = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_mvp_fields)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                sources.append({**source, "status": "invalid-json", "inspection_complete": False})
+                continue
+            if not isinstance(metadata, dict):
+                sources.append({**source, "status": "invalid-object", "inspection_complete": False})
+                continue
+            if metadata.get("id") != task_id:
+                conflicts.append({
+                    "field": "id",
+                    "values": [
+                        {"value": task_id, "source": {"kind": "package-directory", "path": relative.rsplit("/", 1)[0]}},
+                        {"value": metadata.get("id"), "source": source},
+                    ],
+                })
+                sources.append({**source, "status": "task-id-mismatch", "inspection_complete": True})
+                continue
+            if set(metadata) != TASK_METADATA_FIELDS or not all(
+                _valid_metadata_field(field, metadata.get(field), task_id) for field in TASK_METADATA_FIELDS
+            ):
+                sources.append({**source, "status": "invalid-metadata", "inspection_complete": False})
+                continue
+            sources.append({**source, "status": "valid", "inspection_complete": True, "metadata": metadata})
+    return sources, conflicts
+
+
+def _has_git_marker(root: Path) -> bool:
+    current = root
+    while True:
+        try:
+            (current / ".git").lstat()
+            return True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return True
+        if current.parent == current:
+            return False
+        current = current.parent
 
 
 def create_task(project_root: Path, title: str, work_class: str, task_id: str | None = None, *, new_product: bool = False) -> Path:

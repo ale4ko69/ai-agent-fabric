@@ -25,8 +25,8 @@ except ImportError:
     jsonschema = None
 
 from ai_agent_fabric import client_launch, codex_project, copilot_project, distribution, project_install
-from ai_agent_fabric.entrypoints import observe_tasks, restore_task, start_task
-from ai_agent_fabric.memory import claim_socrates_chat, record, transfer_socrates_chat
+from ai_agent_fabric.entrypoints import observe_tasks, prepare_project_root_route, process_project_root_host_result, restore_task, start_task
+from ai_agent_fabric.memory import claim_socrates_chat, connect, get_project_root_chat, initialize, migrate_connection, record, transfer_socrates_chat
 from ai_agent_fabric.socrates import transition_step
 from ai_agent_fabric.task_export_contract import collect
 
@@ -56,6 +56,124 @@ class CodexProjectTest(unittest.TestCase):
             [sys.executable, "-I", "-S", "-B", str(self.project / project_install.LAUNCHER), *arguments],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
+
+    def test_project_root_schema_migrates_idempotently_from_version_18(self) -> None:
+        initialize(self.project)
+        connection = connect(self.project, create=False)
+        try:
+            connection.execute("DROP TABLE project_root_chats")
+            connection.execute("PRAGMA user_version=18")
+            connection.commit()
+            migrate_connection(connection)
+            migrate_connection(connection)
+            connection.commit()
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            table = connection.execute("SELECT type FROM sqlite_master WHERE name='project_root_chats'").fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(version, 19)
+        self.assertEqual(table["type"], "table")
+
+    def test_root_host_protocol_requires_exact_identity_and_acknowledged_receipt(self) -> None:
+        started = start_task(self.project, "Root protocol task", "small-bug", "root-protocol")
+        initial = prepare_project_root_route(self.project, started["task_id"], "Root protocol task", "codex")
+        request = initial["host_request"]
+        not_found = {
+            "request_id": request["request_id"], "action": request["action"],
+            "project_ref": request["project_ref"], "client": request["client"], "task_id": request["task_id"],
+            "outcome": "not-found", "discovery_complete": True, "candidate_thread_ids": [],
+            "project_thread_ids": [], "unverified_thread_ids": [], "root_identity_scan_complete": True,
+            "project_verified": True, "client_verified": True, "verification_ref": "project-thread-scan:scan-1",
+        }
+        create_step = process_project_root_host_result(self.project, request, not_found)
+        self.assertEqual(create_step["status"], "host-request-required")
+        create_request = create_step["host_request"]
+        self.assertEqual(create_request["action"], "create-root")
+        created = {
+            "request_id": create_request["request_id"], "action": create_request["action"],
+            "project_ref": create_request["project_ref"], "client": create_request["client"],
+            "task_id": create_request["task_id"], "outcome": "created", "thread_id": "codex-thread-real-17",
+            "project_thread_ids": ["codex-thread-real-17"], "candidate_thread_ids": ["codex-thread-real-17"],
+            "unverified_thread_ids": [], "root_identity_scan_complete": True,
+            "project_verified": True, "client_verified": True, "identity_verified": True,
+            "matched_root_marker": create_request["root_marker"],
+            "verification_ref": "thread-read:codex-thread-real-17",
+        }
+        delivery_step = process_project_root_host_result(self.project, create_request, created)
+        delivery_request = delivery_step["host_request"]
+        self.assertEqual(delivery_request["action"], "deliver-task")
+        delivered = {
+            "request_id": delivery_request["request_id"], "action": delivery_request["action"],
+            "project_ref": delivery_request["project_ref"], "client": delivery_request["client"],
+            "task_id": delivery_request["task_id"], "outcome": "delivered", "acknowledged": True,
+            "acknowledged_task_id": delivery_request["task_id"],
+            "thread_id": delivery_request["expected_thread_id"],
+            "project_verified": True, "client_verified": True, "identity_verified": True,
+            "verification_ref": delivery_request["verification_ref"], "receipt_ref": "thread-read:item-9",
+        }
+        result = process_project_root_host_result(self.project, delivery_request, delivered)
+        self.assertEqual((result["status"], result["thread_id"]), ("delivered", "codex-thread-real-17"))
+        saved = get_project_root_chat(self.project, "codex")
+        self.assertEqual(saved["last_task_id"], "root-protocol")
+        self.assertEqual(saved["receipt_ref"], "thread-read:item-9")
+
+        next_started = start_task(self.project, "Second Root task", "small-bug", "second-root-task")
+        reused = prepare_project_root_route(self.project, next_started["task_id"], "Second Root task", "codex")["host_request"]
+        self.assertEqual(reused["expected_thread_id"], "codex-thread-real-17")
+        verified_existing = {
+            "request_id": reused["request_id"], "action": reused["action"], "project_ref": reused["project_ref"],
+            "client": reused["client"], "task_id": reused["task_id"], "outcome": "found",
+            "thread_id": "codex-thread-real-17", "candidate_thread_ids": ["codex-thread-real-17"],
+            "project_thread_ids": ["codex-thread-real-17"], "unverified_thread_ids": [], "root_identity_scan_complete": True,
+            "project_verified": True, "client_verified": True, "identity_verified": True,
+            "matched_root_marker": reused["root_marker"],
+            "verification_ref": "thread-read:codex-thread-real-17",
+        }
+        self.assertEqual(process_project_root_host_result(self.project, reused, verified_existing)["host_request"]["action"], "deliver-task")
+        mismatched = {
+            "request_id": reused["request_id"], "action": reused["action"], "project_ref": reused["project_ref"],
+            "client": reused["client"], "task_id": reused["task_id"], "outcome": "found",
+            "thread_id": "another-thread", "candidate_thread_ids": ["another-thread"],
+            "project_thread_ids": ["another-thread"], "unverified_thread_ids": [], "root_identity_scan_complete": True,
+            "project_verified": True, "client_verified": True, "identity_verified": True,
+            "matched_root_marker": reused["root_marker"],
+            "verification_ref": "thread-read:another-thread",
+        }
+        blocked = process_project_root_host_result(self.project, reused, mismatched)
+        self.assertEqual(blocked["status"], "ambiguous")
+
+    def test_root_host_ambiguity_and_unsupported_never_persist_identity(self) -> None:
+        started = start_task(self.project, "Unresolved Root task", "small-bug", "unresolved-root")
+        unsupported_client = prepare_project_root_route(self.project, started["task_id"], "Unresolved Root task", "copilot")
+        self.assertEqual(unsupported_client["status"], "unsupported")
+        request = prepare_project_root_route(self.project, started["task_id"], "Unresolved Root task", "codex")["host_request"]
+        invalid_task_request = {**request, "task_id": "../outside"}
+        invalid_task_result = {
+            "request_id": invalid_task_request["request_id"], "action": invalid_task_request["action"],
+            "project_ref": invalid_task_request["project_ref"], "client": invalid_task_request["client"],
+            "task_id": invalid_task_request["task_id"], "outcome": "unsupported",
+        }
+        with self.assertRaisesRegex(ValueError, "ASCII kebab-case"):
+            process_project_root_host_result(self.project, invalid_task_request, invalid_task_result)
+        ambiguous = {
+            "request_id": request["request_id"], "action": request["action"], "project_ref": request["project_ref"],
+            "client": request["client"], "task_id": request["task_id"], "outcome": "ambiguous",
+            "candidate_thread_ids": ["thread-a", "thread-b"],
+        }
+        self.assertEqual(process_project_root_host_result(self.project, request, ambiguous)["status"], "ambiguous")
+        incomplete_scan = {
+            "request_id": request["request_id"], "action": request["action"], "project_ref": request["project_ref"],
+            "client": request["client"], "task_id": request["task_id"], "outcome": "not-found",
+            "discovery_complete": False, "candidate_thread_ids": [], "project_thread_ids": ["unmarked-legacy-root"],
+            "unverified_thread_ids": ["unmarked-legacy-root"], "root_identity_scan_complete": False, "project_verified": True,
+            "client_verified": True, "verification_ref": "project-thread-scan:partial",
+        }
+        self.assertEqual(process_project_root_host_result(self.project, request, incomplete_scan)["status"], "ambiguous")
+        unsupported = {**ambiguous, "outcome": "unsupported", "reason": "Selected host cannot read thread history"}
+        result = process_project_root_host_result(self.project, request, unsupported)
+        self.assertEqual(result["status"], "unsupported")
+        self.assertIn("cannot read", result["reason"])
+        self.assertIsNone(get_project_root_chat(self.project, "codex"))
 
     def test_pinned_launch_help_and_unavailable_client(self) -> None:
         help_result = self.launcher("--help")
@@ -521,6 +639,69 @@ class CodexProjectTest(unittest.TestCase):
         self.assertEqual(reverse_state["socrates_chat"]["client"], "codex")
         self.assertEqual(reverse_state["lifecycle"]["next_action"], "implementation")
         self.assertEqual(reverse_state["records"][-1]["evidence"]["old_client"], "copilot")
+
+    def test_single_client_transfer_supports_same_client_and_verified_legacy_source(self) -> None:
+        same_task = "same-client-transfer"
+        start_task(self.project, "Same client transfer", "small-bug", same_task)
+        claim_socrates_chat(self.project, same_task, "same-source-codex", client="codex")
+        same_before = restore_task(self.project, same_task)["memory"]
+        with self.assertRaisesRegex(ValueError, "destination client is not bound"):
+            transfer_socrates_chat(self.project, same_task, "same-source-codex", "unbound-copilot-chat", "copilot")
+        same_preview = transfer_socrates_chat(
+            self.project, same_task, "same-source-codex", "same-destination-codex", "codex",
+        )
+        self.assertEqual(same_preview["old_client"], "codex")
+        self.assertIsNone(same_preview["source_client_verification"])
+        same_result = transfer_socrates_chat(
+            self.project, same_task, "same-source-codex", "same-destination-codex", "codex",
+            reviewed_preview_sha256=same_preview["preview_sha256"], previewed_at=same_preview["previewed_at"],
+            decision="approve", decision_reference="owner:chat#same-client-transfer",
+            source_quiescent=True, destination_verified=True,
+        )
+        self.assertTrue(same_result["transferred"])
+        same_after = restore_task(self.project, same_task)["memory"]
+        self.assertEqual(same_after["socrates_chat"]["client"], "codex")
+        self.assertEqual(same_after["lifecycle"], same_before["lifecycle"])
+        self.assertEqual(same_after["steps"], same_before["steps"])
+
+        legacy_task = "legacy-client-transfer"
+        start_task(self.project, "Legacy client transfer", "small-bug", legacy_task)
+        claim_socrates_chat(self.project, legacy_task, "legacy-source-codex")
+        source_evidence = {"client": "codex", "reference": "codex:thread-read#legacy-owner"}
+        with self.assertRaisesRegex(ValueError, "explicitly verified"):
+            transfer_socrates_chat(
+                self.project, legacy_task, "legacy-source-codex", "legacy-destination-codex", "codex",
+            )
+        with self.assertRaisesRegex(ValueError, "destination client"):
+            transfer_socrates_chat(
+                self.project, legacy_task, "legacy-source-codex", "legacy-destination-copilot", "copilot",
+                source_client_verification={"client": "copilot", "reference": "copilot:thread-read#wrong-source"},
+            )
+        legacy_preview = transfer_socrates_chat(
+            self.project, legacy_task, "legacy-source-codex", "legacy-destination-codex", "codex",
+            source_client_verification=source_evidence,
+        )
+        self.assertEqual(legacy_preview["verified_old_client"], "codex")
+        self.assertEqual(legacy_preview["source_client_verification"], source_evidence)
+        with self.assertRaisesRegex(ValueError, "fresh preview"):
+            transfer_socrates_chat(
+                self.project, legacy_task, "legacy-source-codex", "legacy-destination-codex", "codex",
+                reviewed_preview_sha256=legacy_preview["preview_sha256"], previewed_at=legacy_preview["previewed_at"],
+                decision="approve", decision_reference="owner:chat#legacy-client-transfer",
+                source_quiescent=True, destination_verified=True,
+                source_client_verification={"client": "codex", "reference": "codex:thread-read#changed-source"},
+            )
+        legacy_result = transfer_socrates_chat(
+            self.project, legacy_task, "legacy-source-codex", "legacy-destination-codex", "codex",
+            reviewed_preview_sha256=legacy_preview["preview_sha256"], previewed_at=legacy_preview["previewed_at"],
+            decision="approve", decision_reference="owner:chat#legacy-client-transfer",
+            source_quiescent=True, destination_verified=True, source_client_verification=source_evidence,
+        )
+        self.assertTrue(legacy_result["transferred"])
+        evidence = restore_task(self.project, legacy_task)["memory"]["records"][-1]["evidence"]
+        self.assertIsNone(evidence["old_client"])
+        self.assertEqual(evidence["verified_old_client"], "codex")
+        self.assertEqual(evidence["source_client_verification"], source_evidence)
 
     def test_legacy_receipt_validation(self) -> None:
         preview = codex_project.codex_project_preview(self.project)

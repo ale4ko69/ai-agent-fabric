@@ -143,10 +143,43 @@ durable task state regardless of this selection; it does not claim or transfer
 the task. Its `socrates_chat_request` distinguishes the selected client from
 the saved owner and indicates exact reopen, new chat, explicit handoff or a blocker.
 
+After `start --apply`, Root routes the task before handing it to Socrates. Request
+the exact project Root host operation, execute it through the selected client's
+supported host tools, and validate each response:
+
+```bash
+ai-agent-fabric root-chat request <target> <task-id> --title "<task-title>" --client codex --json
+ai-agent-fabric root-chat result <target> --request '<host-request-json>' --result '<host-result-json>' --json
+```
+
+Repeat `root-chat result` with each returned next request. The host must inventory
+both active and archived project-thread history through every page, classify all
+threads, verify the exact client/project/thread identity, and read back the task
+acknowledgement. Root creation is blocked when inventory is incomplete or any
+existing thread is unclassified. The launcher cannot call Desktop chat APIs itself.
+In this session the verified operation path is Codex. Clients without a documented
+equivalent host adapter return `unsupported`. Do not report delivery until the final
+result confirms the exact task receipt.
+
+For a missing task manifest, first inspect the evidence-bound recovery preview:
+
+```bash
+ai-agent-fabric spec recover-metadata <target> <task-id> --json
+ai-agent-fabric spec recover-metadata <target> <task-id> --apply --reviewed-preview-sha256 <preview_sha256> --json
+```
+
+Application requires a complete, conflict-free preview and creates only the missing
+`task.json`. It does not change task memory or approvals. If evidence changes, inspect
+a fresh preview. Unknown values may be supplied through `--owner-values '<json>'` and
+are attributed in the preview. If supplied on preview, repeat the identical
+`--owner-values` JSON on apply so the reviewed preview digest matches.
+
 On a dual binding, initial `socrates claim` requires `--client codex` or
 `--client copilot` and the real ID of that client's visible Socrates session.
-To move an unfinished task, stop the old session's work, reconcile in-flight
-actions, and open a fresh destination session. Preview the exact handoff:
+Transfers work within a single-client binding when the destination client is bound,
+and retain the existing dual-client path. To move an unfinished task, stop the old
+session's work, reconcile in-flight actions, and open a fresh destination session.
+Preview the exact handoff:
 
 ```bash
 ai-agent-fabric socrates transfer <target> --session <task-id> --from-thread-id <old-id> --to-client copilot --to-thread-id <new-id> --json
@@ -161,6 +194,12 @@ command with:
 ```text
 --apply --decision approve --decision-reference <actual-chat-and-message-reference> --reviewed-preview-sha256 <preview_sha256> --previewed-at <previewed_at> --source-quiescent --destination-verified
 ```
+
+For a legacy claim with no saved source client in a single-client project, add
+`--source-client-verification '{"client":"codex","reference":"<actual-source-thread-evidence>"}'`
+to both preview and apply. The client must match the sole bound destination, and the
+verification is covered by the preview hash. A legacy claim in a multi-client binding
+remains blocked until its source client is established.
 
 Use a unique short reference to the actual decision, not the transcript. Do not
 apply a denial or infer consent. The decision is bound to this project, task, old
