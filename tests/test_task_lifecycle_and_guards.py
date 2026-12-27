@@ -1109,6 +1109,128 @@ class TaskLifecycleAndGuardsTest(unittest.TestCase):
         self.assertEqual(restore_picker(self.project, "second-task")["task_id"], "second-task")
         self.assertNotIn("socrates_handoff", picker)
 
+    def test_incomplete_neighbor_does_not_block_restore_across_task_branches(self) -> None:
+        start_task(self.project, "First task", "small-bug", "first-task")
+        start_task(self.project, "Second task", "small-bug", "second-task")
+        claim_socrates_chat(self.project, "first-task", "first-task-chat")
+        claim_socrates_chat(self.project, "second-task", "second-task-chat")
+
+        damaged = self.project / "docs/specs/active/damaged-neighbor"
+        (damaged / "evidence").mkdir(parents=True)
+        (damaged / "tasks.md").write_text("# Retained damaged package\n", encoding="utf-8")
+        (damaged / "evidence/notes.md").write_text("Keep this content for owner-directed recovery.\n", encoding="utf-8")
+        manifest = damaged / "task.json"
+        self.assertFalse(manifest.exists())
+
+        git = shutil.which("git")
+        if git is None:
+            self.fail("Git is required to verify task-branch switching")
+
+        def run_git(*arguments: str) -> str:
+            completed = subprocess.run(
+                [git, *arguments], cwd=self.project, check=True, capture_output=True, text=True,
+            )
+            return completed.stdout.strip()
+
+        run_git("init")
+        run_git("config", "user.name", "AI Agent Fabric Test")
+        run_git("config", "user.email", "fabric-test@example.invalid")
+        branch_marker = self.project / "branch-marker.txt"
+        branch_marker.write_text("base\n", encoding="utf-8")
+        run_git("add", "branch-marker.txt")
+        run_git("commit", "-m", "test branch base")
+        default_branch = run_git("branch", "--show-current")
+        run_git("checkout", "-b", "task-one")
+        branch_marker.write_text("task one\n", encoding="utf-8")
+        run_git("add", "branch-marker.txt")
+        run_git("commit", "-m", "task one branch")
+        run_git("checkout", default_branch)
+        run_git("checkout", "-b", "task-two")
+        branch_marker.write_text("task two\n", encoding="utf-8")
+        run_git("add", "branch-marker.txt")
+        run_git("commit", "-m", "task two branch")
+
+        expected_claims = {
+            "first-task": "first-task-chat",
+            "second-task": "second-task-chat",
+        }
+        for branch in ("task-one", "task-two", "task-one"):
+            run_git("checkout", branch)
+
+            work = work_router(self.project)
+            self.assertEqual(work["route"], "select-task")
+            self.assertEqual({task["id"] for task in work["tasks"]}, set(expected_claims))
+            self.assertEqual(len(work["diagnostics"]), 1)
+            diagnostic = work["diagnostics"][0]
+            self.assertEqual(diagnostic["task_id"], "damaged-neighbor")
+            self.assertEqual(diagnostic["path"], str(manifest))
+            self.assertEqual(diagnostic["reason"], "Missing task.json")
+            self.assertIn("No supported automatic recovery command applies", diagnostic["guidance"])
+            self.assertEqual(work_router(self.project, "damaged-neighbor")["route"], "incomplete-task")
+
+            picker = restore_picker(self.project)
+            self.assertEqual({task["id"] for task in picker["tasks"]}, set(expected_claims))
+            self.assertEqual(len(picker["diagnostics"]), 1)
+            for task_id, expected_thread in expected_claims.items():
+                self.assertEqual(restore_picker(self.project, task_id)["task_id"], task_id)
+                restored = restore_task(self.project, task_id)
+                self.assertEqual(restored["memory"]["socrates_chat"]["thread_id"], expected_thread)
+
+        def package_snapshot(package: Path) -> tuple[tuple[str, str, bytes | None], ...]:
+            entries: list[tuple[str, str, bytes | None]] = []
+            for path in sorted(package.rglob("*")):
+                relative = str(path.relative_to(package)).replace("\\", "/")
+                if path.is_dir():
+                    entries.append((relative, "directory", None))
+                elif path.is_file():
+                    entries.append((relative, "file", path.read_bytes()))
+                else:
+                    entries.append((relative, "other", None))
+            return tuple(entries)
+
+        memory_path = self.project / ".agent-fabric/memory.db"
+        task_ids = tuple(expected_claims) + ("damaged-neighbor",)
+
+        def related_memory_snapshot() -> tuple[tuple[str, tuple[tuple[object, ...], ...]], ...]:
+            placeholders = ",".join("?" for _ in task_ids)
+            with closing(sqlite3.connect(memory_path)) as connection:
+                return tuple(
+                    (table, tuple(connection.execute(
+                        f"SELECT * FROM {table} WHERE {key_column} IN ({placeholders}) ORDER BY 1", task_ids,
+                    ).fetchall()))
+                    for table, key_column in (
+                        ("sessions", "id"), ("task_lifecycles", "session_id"),
+                        ("socrates_chats", "session_id"), ("records", "session_id"),
+                    )
+                )
+
+        package_before = package_snapshot(damaged)
+        memory_before = related_memory_snapshot()
+        with self.assertRaises(ValueError) as direct_error:
+            restore_task(self.project, "damaged-neighbor")
+        self.assertIn(str(manifest), str(direct_error.exception))
+        self.assertIn("Missing task.json", str(direct_error.exception))
+        self.assertIn("No supported automatic recovery command applies", str(direct_error.exception))
+        with self.assertRaises(ValueError) as picker_error:
+            restore_picker(self.project, "damaged-neighbor")
+        self.assertIn(str(manifest), str(picker_error.exception))
+
+        cli_error = io.StringIO()
+        with mock.patch.object(
+            sys, "argv", [
+                "ai-agent-fabric", "restore", str(self.project), "damaged-neighbor",
+                "--home", str(self.home), "--json",
+            ],
+        ), redirect_stdout(io.StringIO()), redirect_stderr(cli_error):
+            with self.assertRaises(SystemExit) as cli_result:
+                main()
+        self.assertEqual(cli_result.exception.code, 2)
+        self.assertIn(str(manifest), cli_error.getvalue())
+        self.assertIn("Missing task.json", cli_error.getvalue())
+        self.assertEqual(package_snapshot(damaged), package_before)
+        self.assertEqual(related_memory_snapshot(), memory_before)
+        self.assertFalse(manifest.exists())
+
     def test_codex_session_start_hook_is_read_only_and_returns_active_task_data(self) -> None:
         start_task(self.project, "Hook task", "small-bug", "hook-task")
         hook = SOURCE_ROOT / "hooks" / "codex_session_start.py"

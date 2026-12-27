@@ -21,21 +21,33 @@ from .task_specs import archive_task as archive_task_package, archived_package_p
 def work_router(project_root: Path, selector: str | None = None) -> dict[str, Any]:
     """Choose one local Fabric path without creating state or executing project commands."""
     root = project_root.resolve()
-    tasks = _active_tasks(root)
+    tasks, diagnostics = _active_tasks(root)
+    result: dict[str, Any]
     if selector:
         selected_id = slugify(selector)
         if any(task["id"] == selected_id for task in tasks):
-            return {"route": "restore", "task_id": selected_id, "next_command": "restore"}
-        return {"route": "start", "requested_id": selected_id, "next_command": "start"}
-    if len(tasks) == 1:
-        return {"route": "restore", "task_id": tasks[0]["id"], "next_command": "restore"}
-    if not tasks:
-        return {"route": "start", "next_command": "start"}
-    return {
-        "route": "select-task",
-        "tasks": tasks,
-        "next_command": "restore <task-id>",
-    }
+            result = {"route": "restore", "task_id": selected_id, "next_command": "restore"}
+        else:
+            damaged = next((item for item in diagnostics if item["task_id"] == selected_id), None)
+            if damaged is not None:
+                result = {"route": "incomplete-task", "task_id": selected_id, "diagnostic": damaged}
+            else:
+                result = {"route": "start", "requested_id": selected_id, "next_command": "start"}
+    elif len(tasks) == 1:
+        result = {"route": "restore", "task_id": tasks[0]["id"], "next_command": "restore"}
+    elif tasks:
+        result = {
+            "route": "select-task",
+            "tasks": tasks,
+            "next_command": "restore <task-id>",
+        }
+    elif diagnostics:
+        result = {"route": "incomplete-tasks"}
+    else:
+        result = {"route": "start", "next_command": "start"}
+    if diagnostics:
+        result["diagnostics"] = diagnostics
+    return result
 
 
 def start_preview(project_root: Path, title: str, work_class: str, task_id: str | None = None, *, new_product: bool = False) -> dict[str, str]:
@@ -124,9 +136,22 @@ def restore_task(project_root: Path, task_id: str, *, client_selection: dict[str
     """Return task context without letting Root resume or impersonate Socrates."""
     root = project_root.resolve()
     package = package_path(root, task_id)
-    metadata = json.loads((package / "task.json").read_text(encoding="utf-8"))
+    if not package.is_dir():
+        raise FileNotFoundError(f"Task package does not exist: {package}")
+    metadata_path = package / "task.json"
+    try:
+        if not stat.S_ISREG(metadata_path.stat().st_mode):
+            raise ValueError(_format_task_diagnostic(package, "Expected regular task metadata"))
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise ValueError(_format_task_diagnostic(package, "Missing task.json")) from error
+    except OSError as error:
+        reason = error.strerror or str(error)
+        raise ValueError(_format_task_diagnostic(package, f"Unable to read task.json: {reason}")) from error
+    except json.JSONDecodeError as error:
+        raise ValueError(_format_task_diagnostic(package, f"task.json is not valid JSON: {error.msg}")) from error
     if not isinstance(metadata, dict) or not isinstance(metadata.get("id"), str) or not isinstance(metadata.get("title"), str):
-        raise ValueError(f"Task metadata is invalid: {package / 'task.json'}")
+        raise ValueError(_format_task_diagnostic(package, "Invalid task metadata"))
     # Restore must never manufacture a blank lifecycle for an existing package:
     # absence is a recovery problem, not a new-task signal.
     if not database_path(root).is_file():
@@ -312,14 +337,18 @@ def _socrates_chat_request(task_id: str, title: str, selection: dict[str, str] |
 
 def restore_picker(project_root: Path, selection: str | None = None) -> dict[str, Any]:
     """Resolve a human-friendly task selection before any restore mutation occurs."""
-    tasks = _active_tasks(project_root.resolve())
+    tasks, diagnostics = _active_tasks(project_root.resolve())
     choices = [{"number": index, **task} for index, task in enumerate(tasks, start=1)]
     if selection is None:
-        return {
-            "route": "select-task" if choices else "start",
+        route = "select-task" if choices else "incomplete-tasks" if diagnostics else "start"
+        result = {
+            "route": route,
             "tasks": choices,
             "selection_help": "Choose a number, exact title, or task id; restore has not run yet.",
         }
+        if diagnostics:
+            result["diagnostics"] = diagnostics
+        return result
     selected = next((task for task in tasks if task["id"] == selection), None)
     if selected is None and selection.isdecimal():
         position = int(selection)
@@ -328,8 +357,14 @@ def restore_picker(project_root: Path, selection: str | None = None) -> dict[str
     if selected is None:
         selected = next((task for task in tasks if task["title"].casefold() == selection.casefold()), None)
     if selected is None:
+        damaged = next((item for item in diagnostics if item["task_id"] == selection), None)
+        if damaged is not None:
+            raise ValueError(_format_task_diagnostic(Path(damaged["package"]), damaged["reason"]))
         raise ValueError("Task selection does not match an active task; run restore without a selection to view the list")
-    return {"route": "restore", "task_id": selected["id"], "selected": selected}
+    result = {"route": "restore", "task_id": selected["id"], "selected": selected}
+    if diagnostics:
+        result["diagnostics"] = diagnostics
+    return result
 
 
 def _ensure_memory(project_root: Path) -> None:
@@ -340,16 +375,22 @@ def _ensure_memory(project_root: Path) -> None:
         initialize(project_root)
 
 
-def _active_tasks(project_root: Path) -> list[dict[str, str]]:
+def _active_tasks(project_root: Path) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     root = task_root(project_root)
     active_root = root / "active"
     try:
         active_root.lstat()
     except FileNotFoundError:
-        return []
+        return [], []
     tasks: list[dict[str, str]] = []
+    diagnostics: list[dict[str, str]] = []
     for package in sorted(active_root.iterdir()):
-        if not stat.S_ISDIR(package.stat().st_mode):
+        try:
+            package_stat = package.stat()
+        except OSError as error:
+            diagnostics.append(_task_diagnostic(package, f"Unable to inspect active task package: {error.strerror or error}"))
+            continue
+        if not stat.S_ISDIR(package_stat.st_mode):
             continue
         metadata_path = package / "task.json"
         try:
@@ -361,7 +402,37 @@ def _active_tasks(project_root: Path) -> list[dict[str, str]]:
                     and all(isinstance(metadata.get(key), str) and metadata[key].strip()
                             for key in ("id", "title", "work_class"))):
                 raise ValueError("Invalid active task metadata")
+        except FileNotFoundError:
+            diagnostics.append(_task_diagnostic(package, "Missing task.json"))
+            continue
+        except json.JSONDecodeError as error:
+            diagnostics.append(_task_diagnostic(package, f"task.json is not valid JSON: {error.msg}"))
+            continue
         except (OSError, ValueError) as error:
-            raise ValueError(f"Active task discovery unavailable: {metadata_path}") from error
+            diagnostics.append(_task_diagnostic(package, str(error)))
+            continue
         tasks.append({key: metadata[key] for key in ("id", "title", "work_class")})
-    return tasks
+    return tasks, diagnostics
+
+
+def _task_diagnostic(package: Path, reason: str) -> dict[str, str]:
+    metadata_path = package / "task.json"
+    guidance = (
+        "No supported automatic recovery command applies to a missing task.json. "
+        "Preserve the package and ask the project owner to recover its metadata from a trusted source. "
+        "Fabric will not create a manifest or claim."
+        if reason == "Missing task.json"
+        else "Preserve the package for owner-directed review. Fabric will not repair metadata or create a claim."
+    )
+    return {
+        "task_id": package.name,
+        "package": str(package),
+        "path": str(metadata_path),
+        "reason": reason,
+        "guidance": guidance,
+    }
+
+
+def _format_task_diagnostic(package: Path, reason: str) -> str:
+    diagnostic = _task_diagnostic(package, reason)
+    return f"Active task package is incomplete: {diagnostic['path']} ({reason}). {diagnostic['guidance']}"
