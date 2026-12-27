@@ -11,7 +11,7 @@ Root remains the owner's contact and continues observing other tasks.
 ## Project-local Codex next-machine validation
 
 The project-only path is **runtime installation, then a separate adapter
-preview/apply**. Use only its scoped Python launcher. It links `.codex/agents` to the eight persona TOML files
+preview/apply**. Use only its scoped Python launcher. It installs persona TOML files in `.codex/agents`
 and links the project entry and New Product skills under `.agents/skills`, not a Desktop plugin or
 global configuration. `project codex-status <project> --json` observes filesystem
 ownership; `file_installation: installed` does not mean the app discovered anything.
@@ -20,15 +20,16 @@ Both `desktop_discovery` and `claim_restore` remain `unverified`.
 On the next computer, with a reviewed fresh runtime and explicit owner approval:
 
 1. Preview `project codex-install`, inspect all relative targets and the pinned
-   release, then apply its exact `--expected-preview-sha256`. Existing `.codex`
-   state blocks install, even if empty; never delete user state merely to make
-   installation succeed. Inspect it and agree on a separate target instead.
+   release, then apply its exact `--expected-preview-sha256`. Any existing `.codex`
+   entry blocks a first-time install, even if it is an empty directory. Never delete
+   or replace user state to make installation succeed. Inspect it and use a separately
+   agreed target if needed.
 2. Record the OS/filesystem, actual Desktop version, project root and trust state.
    Run `project codex-status`. Native symlink failure is a concrete blocker; no
    junction, copy, elevation or global-config workaround is silently authorized.
-3. Open/trust that exact project in Desktop using its real UI. Observe all eight
-   personas (`socrates`, `aristotle`, `plato`, `kepler`, `heracles`, `athena`, `euclid`,
-   `metis`) and both `agent-fabric-project` and `agent-fabric-new-product` skills.
+3. Open/trust that exact project in Desktop using its real UI. Observe all nine
+   personas (`socrates`, `aristotle`, `plato`, `kepler`, `heracles`, `athena`, `daedalus`,
+   `euclid`, `metis`) and both `agent-fabric-project` and `agent-fabric-new-product` skills.
    Check the content and targets. If they are hidden or ignored, record which links the app cannot
    observe, the build and any actual error; stop instead of claiming support.
    Project/config-layer discovery in the pinned upstream code does not prove that
@@ -36,11 +37,12 @@ On the next computer, with a reviewed fresh runtime and explicit owner approval:
 4. Invoke the governed project entry as Root. Preview a bounded throwaway task and
    create it only after approval. Verify the task is awaiting its separate Socrates
    chat and Root has not planned, implemented, delegated or claimed it.
-5. **Explicit transfer:** use an actually supported client capability and owner
+5. **Explicit transfer:** use a verified, actually supported client capability and owner
    authorization to create a real separate project chat or reopen the exact bound
    one, then transfer the task id, pinned context, Socrates companion and activation
    packet. If unavailable, report the actual owner action required. Obtain that chat's real
-   Desktop thread ID from an actually available identity surface. Never use a
+   Desktop thread ID from an actually available identity surface. The launcher does
+   not call Desktop chat APIs itself. Never use a
    synthetic identifier, chat title, guessed URL, native agent id or undocumented
    or unsupported creation/reopen API. Only that separate chat runs `socrates claim`.
 6. If creation, real identity or exact reopening is unavailable, stop and leave the
@@ -112,9 +114,11 @@ starts only when the Fabric skill invokes `start ... --apply`. This is intention
 prevents a casual sentence from creating project state.
 
 `start --apply` does not prove that Socrates is live. It creates a pending chat claim.
-Root transfers the activation packet. On the project-only Codex path the owner
-creates or reopens the separate Desktop chat manually. On the plugin path Root
-follows the entry skill for that surface. Only the separate chat does task work. `restore` does not execute the next step or run a project
+Root routes the activation packet using supported client capabilities. On the
+project-only Codex path, actual chat creation or reopening and identity access must
+be verified for the host in use. If unavailable, report the owner action required
+and leave the task pending. On the plugin path Root follows the entry skill for
+that surface. Only the separate chat does task work. `restore` does not execute the next step or run a project
 command. It reconstructs the chosen task packet and returns the bound chat id when one
 exists, so Root can reopen that exact chat. Socrates claims the task and then reads its
 `next_action` before doing work. A completed checklist step remains completed; a
