@@ -4,6 +4,12 @@ Entries summarize changes in the repository by the version declared in
 `pyproject.toml`. A source entry records code history. Use
 `project context <project> --json` to check the version a particular project runs.
 
+## 0.1.43 source
+
+- Improved recovery of task metadata and routing through verified Root chats,
+  including complete chat-history scans and verified same-client Socrates transfers.
+- Clarified recovery evidence and owner values for task metadata changes.
+
 ## 0.1.39.dev1 source
 
 - Clarified agent evidence, continuity, and proportional validation guidance,
