@@ -1,24 +1,246 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import shutil
 import sqlite3
 import stat
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from .harness import flush_guard_traces, resume_snapshot
 from .memory import (
-    activate_task_lifecycle, archive_completed_lifecycle, database_path, initialize,
+    activate_task_lifecycle, archive_completed_lifecycle, database_path, get_project_root_chat, initialize,
     observe_task_memory, prepare_socrates_chat, record, require_current_schema, restore as restore_memory,
+    record_project_root_chat,
 )
 from .identifiers import require_task_id, slugify
 from .task_specs import (
     apply_missing_task_metadata, archive_task as archive_task_package, archived_package_path,
     create_task, new_product_context, package_path, preview_missing_task_metadata, task_root, workflow_steps,
 )
+
+
+ROOT_CHAT_CLIENTS = {"codex", "copilot", "claude"}
+ROOT_CHAT_HOST_CLIENTS = {"codex"}
+ROOT_CHAT_ACTIONS = {"find-root", "create-root", "deliver-task"}
+
+
+def prepare_project_root_route(project_root: Path, task_id: str, task_title: str, client: str) -> dict[str, object]:
+    """Prepare an external host request without claiming runtime access to chat APIs."""
+    root = project_root.resolve()
+    stable_id = require_task_id(task_id)
+    if not isinstance(client, str) or client not in ROOT_CHAT_CLIENTS:
+        return {
+            "status": "unsupported",
+            "reason": "No project Root host adapter is declared for this client",
+            "client": client,
+            "task_id": stable_id,
+            "project_ref": str(root),
+        }
+    if client not in ROOT_CHAT_HOST_CLIENTS:
+        return {
+            "status": "unsupported",
+            "reason": f"No verified project-scoped Root host adapter is available for {client} in this session",
+            "client": client,
+            "task_id": stable_id,
+            "project_ref": str(root),
+        }
+    if not isinstance(task_title, str) or not task_title.strip():
+        raise ValueError("A task title is required to prepare Root delivery")
+    if not database_path(root).is_file():
+        return {
+            "status": "unsupported",
+            "reason": "Project-local memory is unavailable, so no durable Root identity can be checked",
+            "client": client,
+            "task_id": stable_id,
+            "project_ref": str(root),
+        }
+    saved = get_project_root_chat(root, client)
+    marker = _project_root_marker(root, client)
+    request: dict[str, object] = {
+        "schema_version": 1,
+        "request_id": uuid.uuid4().hex,
+        "action": "find-root",
+        "project_ref": str(root),
+        "client": client,
+        "task_id": stable_id,
+        "task_title": task_title.strip(),
+        "root_marker": marker,
+        "identity_rule": "Match the exact marker in a thread that is verified as belonging to this exact project and client. Never select by title or recency.",
+        "host_operations": ["list_threads_by_exact_project", "read_thread_for_root_marker", "create_thread_with_root_marker", "send_task_to_thread", "read_thread_receipt"],
+        "delivery_payload": {"task_id": stable_id, "title": task_title.strip()},
+        "host_boundary": "The pinned Fabric runtime cannot invoke host chat APIs. The current host must perform list/read/create/send and return a structured result.",
+    }
+    if saved is not None:
+        request["expected_thread_id"] = saved["thread_id"]
+        request["previous_verification_ref"] = saved["verification_ref"]
+    return {"status": "host-request-required", "host_request": request}
+
+
+def process_project_root_host_result(
+    project_root: Path,
+    host_request: dict[str, object],
+    host_result: dict[str, object],
+) -> dict[str, object]:
+    """Validate exact host identity and receipt evidence, then request the next action or persist Root."""
+    root = project_root.resolve()
+    if not isinstance(host_request, dict) or not isinstance(host_result, dict):
+        raise ValueError("Root host request and result must be JSON objects")
+    if host_request.get("schema_version") != 1 or host_request.get("action") not in ROOT_CHAT_ACTIONS:
+        raise ValueError("Unsupported Root host request shape")
+    client = host_request.get("client")
+    task_id = host_request.get("task_id")
+    if (
+        host_request.get("project_ref") != str(root)
+        or not isinstance(client, str)
+        or client not in ROOT_CHAT_CLIENTS
+        or not isinstance(task_id, str)
+        or not isinstance(host_request.get("request_id"), str)
+        or not isinstance(host_request.get("task_title"), str)
+        or not host_request.get("task_title", "").strip()
+        or not isinstance(host_request.get("root_marker"), str)
+        or host_request.get("root_marker") != _project_root_marker(root, client)
+    ):
+        raise ValueError("Root host request does not match this exact project, client, or task")
+    task_id = require_task_id(task_id)
+    action = host_request["action"]
+    expected = {
+        "request_id": host_request["request_id"],
+        "action": action,
+        "project_ref": str(root),
+        "client": client,
+        "task_id": task_id,
+    }
+    if any(host_result.get(key) != value for key, value in expected.items()):
+        raise ValueError("Root host result does not match the exact request, project, client, and task")
+    outcome = host_result.get("outcome")
+    if outcome == "unsupported":
+        reason = host_result.get("reason")
+        return {"status": "unsupported", "reason": reason if isinstance(reason, str) else "Host adapter unavailable", "host_result": host_result}
+    if outcome == "ambiguous":
+        return {"status": "ambiguous", "reason": "Host identity candidates are ambiguous; do not create a replacement", "host_result": host_result}
+
+    if action == "find-root":
+        if outcome == "not-found":
+            candidates = host_result.get("candidate_thread_ids")
+            discovery_ref = host_result.get("verification_ref")
+            if host_request.get("expected_thread_id") is not None:
+                return {"status": "ambiguous", "reason": "Previously recorded Root could not be verified; do not create a replacement", "host_result": host_result}
+            if (not _verified_root_inventory(host_result) or candidates != []
+                    or host_result.get("project_verified") is not True or host_result.get("client_verified") is not True
+                    or not _valid_host_reference(discovery_ref)):
+                return {"status": "ambiguous", "reason": "Root search did not classify every existing project thread, so absence is unproven", "host_result": host_result}
+            next_request = _root_host_request(root, host_request, "create-root")
+            next_request["discovery_ref"] = discovery_ref
+            next_request["prior_action"] = "find-root"
+            next_request["prior_outcome"] = "not-found"
+            next_request["discovery_complete"] = True
+            next_request["prior_project_thread_ids"] = host_result["project_thread_ids"]
+            next_request["prior_unverified_thread_ids"] = host_result["unverified_thread_ids"]
+            next_request["prior_candidate_thread_ids"] = host_result["candidate_thread_ids"]
+            return {"status": "host-request-required", "host_request": next_request}
+        if outcome != "found":
+            raise ValueError("find-root result must be found, not-found, ambiguous, or unsupported")
+        thread_id = host_result.get("thread_id")
+        candidates = host_result.get("candidate_thread_ids")
+        verification_ref = host_result.get("verification_ref")
+        if (not _verified_root_inventory(host_result) or not _valid_host_reference(thread_id) or candidates != [thread_id]
+                or host_result.get("project_verified") is not True or host_result.get("client_verified") is not True
+                or host_result.get("identity_verified") is not True
+                or host_result.get("matched_root_marker") != host_request["root_marker"]
+                or not _valid_host_reference(verification_ref)):
+            return {"status": "ambiguous", "reason": "Host did not verify exactly one Root thread identity", "host_result": host_result}
+        expected_thread = host_request.get("expected_thread_id")
+        if expected_thread is not None and thread_id != expected_thread:
+            return {"status": "ambiguous", "reason": "Saved Root identity differs from host readback", "host_result": host_result}
+        next_request = _root_host_request(root, host_request, "deliver-task")
+        next_request.update({"expected_thread_id": thread_id, "verification_ref": verification_ref})
+        return {"status": "host-request-required", "host_request": next_request}
+
+    if action == "create-root":
+        if (outcome != "created" or host_request.get("prior_action") != "find-root"
+                or host_request.get("prior_outcome") != "not-found" or host_request.get("discovery_complete") is not True
+                or host_request.get("prior_unverified_thread_ids") != []
+                or host_request.get("prior_candidate_thread_ids") != []
+                or not isinstance(host_request.get("prior_project_thread_ids"), list)
+                or not _valid_host_reference(host_request.get("discovery_ref"))):
+            raise ValueError("create-root requires a complete not-found search and a verified created thread")
+        thread_id = host_result.get("thread_id")
+        verification_ref = host_result.get("verification_ref")
+        if (not _verified_root_inventory(host_result) or host_result.get("candidate_thread_ids") != [thread_id]
+                or not _valid_host_reference(thread_id) or host_result.get("project_verified") is not True
+                or host_result.get("client_verified") is not True or host_result.get("identity_verified") is not True
+                or host_result.get("matched_root_marker") != host_request["root_marker"]
+                or not _valid_host_reference(verification_ref)):
+            return {"status": "ambiguous", "reason": "Host did not read back the created Root thread identity", "host_result": host_result}
+        next_request = _root_host_request(root, host_request, "deliver-task")
+        next_request.update({"expected_thread_id": thread_id, "verification_ref": verification_ref})
+        return {"status": "host-request-required", "host_request": next_request}
+
+    if action == "deliver-task":
+        thread_id = host_request.get("expected_thread_id")
+        verification_ref = host_request.get("verification_ref")
+        receipt_ref = host_result.get("receipt_ref")
+        if (
+            outcome != "delivered"
+            or host_result.get("acknowledged") is not True
+            or host_result.get("acknowledged_task_id") != task_id
+            or host_result.get("project_verified") is not True
+            or host_result.get("client_verified") is not True
+            or host_result.get("identity_verified") is not True
+            or host_result.get("thread_id") != thread_id
+            or host_result.get("verification_ref") != verification_ref
+            or not _valid_host_reference(receipt_ref)
+        ):
+            return {"status": "unsupported", "reason": "Host did not verify an acknowledged task receipt in the exact Root thread", "host_result": host_result}
+        stored = record_project_root_chat(root, client, str(thread_id), str(verification_ref), task_id, str(receipt_ref))
+        return {"status": "delivered", "client": client, "project_ref": str(root), "task_id": task_id,
+                "thread_id": stored["thread_id"], "receipt_ref": stored["receipt_ref"]}
+    raise ValueError("Unsupported Root host action")
+
+
+def _root_host_request(root: Path, prior: dict[str, object], action: str) -> dict[str, object]:
+    if action not in ROOT_CHAT_ACTIONS:
+        raise ValueError("Unsupported Root host action")
+    request = {
+        "schema_version": 1,
+        "request_id": uuid.uuid4().hex,
+        "action": action,
+        "project_ref": str(root),
+        "client": prior["client"],
+        "task_id": prior["task_id"],
+        "task_title": prior["task_title"],
+        "root_marker": prior["root_marker"],
+        "host_operations": prior["host_operations"],
+        "delivery_payload": prior["delivery_payload"],
+        "host_boundary": prior.get("host_boundary", "The pinned Fabric runtime cannot invoke host chat APIs; use the actual selected-client host adapter."),
+    }
+    return request
+
+
+def _project_root_marker(root: Path, client: str) -> str:
+    digest = hashlib.sha256(f"{root}\0{client}".encode("utf-8")).hexdigest()
+    return f"ai-agent-fabric-root:v1:{digest}"
+
+
+def _valid_host_reference(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= 512 and not any(ord(character) < 32 for character in value)
+
+
+def _verified_root_inventory(result: dict[str, object]) -> bool:
+    project_threads = result.get("project_thread_ids")
+    candidates = result.get("candidate_thread_ids")
+    unverified = result.get("unverified_thread_ids")
+    if result.get("root_identity_scan_complete") is not True:
+        return False
+    for values in (project_threads, candidates, unverified):
+        if not isinstance(values, list) or any(not _valid_host_reference(item) for item in values) or len(set(values)) != len(values):
+            return False
+    return set(candidates).issubset(project_threads) and set(unverified).issubset(project_threads) and not unverified
 
 
 def work_router(project_root: Path, selector: str | None = None) -> dict[str, Any]:

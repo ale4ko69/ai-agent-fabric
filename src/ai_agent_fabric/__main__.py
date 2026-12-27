@@ -18,7 +18,7 @@ from .task_specs import approve_planned_task, approval_preview, archive_task, at
 from .harness import close_retrospective, flush_guard_traces, health_report, record_checkpoint, resume_snapshot, retrospective_input
 from .maintenance import apply_candidate, candidate_digest, inspect_operation, preview_candidate, parse_candidate, _safe_path
 from .socrates import coordinate_pending, delivery_control, delivery_phase, diagnose
-from .entrypoints import archive_completed_task, follow_observations, observe_tasks, recover_unicode_package, recover_task_metadata, restore_picker, restore_task, root_client_selection, start_preview, start_task, work_router
+from .entrypoints import archive_completed_task, follow_observations, observe_tasks, prepare_project_root_route, process_project_root_host_result, recover_unicode_package, recover_task_metadata, restore_picker, restore_task, root_client_selection, start_preview, start_task, work_router
 from .distribution import adapter_manifest, bind_project, binding_preview, client_enable_preview, client_rollback_preview, client_uninstall_preview, codex_skill_enable_preview, default_fabric_home, disable_codex_skills, enable_client, enable_codex_skills, enter_secret, install_release, onboard_project, project_context, project_onboarding_preview, project_rollback_preview, project_status, project_update_preview, release_preview, release_source_digest, repair_project_update, repair_project_update_preview, require_bound_project, rollback_client, rollback_project, secret_entry_preview, uninstall_client, update_project
 from .memory import guard_retry_abandon, socrates_write_scope, transfer_socrates_chat
 from .socrates import record_guard_failure, record_guard_retry_success, record_harness_signal, resolve_guard, transition_step
@@ -130,6 +130,21 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
     memory_restore.add_argument("--session", required=True)
     memory_restore.add_argument("--home", type=Path, default=default_fabric_home())
     memory_restore.add_argument("--json", action="store_true")
+    root_chat = sub.add_parser("root-chat", help="Prepare or accept a structured host request for a verified project Root chat")
+    root_chat_sub = root_chat.add_subparsers(dest="root_chat_command", required=True)
+    root_chat_request = root_chat_sub.add_parser("request", help="Prepare an exact-identity lookup for one project Root")
+    root_chat_request.add_argument("target", type=Path)
+    root_chat_request.add_argument("task_id")
+    root_chat_request.add_argument("--title", required=True)
+    root_chat_request.add_argument("--client", required=True, choices=("codex", "copilot", "claude"))
+    root_chat_request.add_argument("--home", type=Path, default=default_fabric_home())
+    root_chat_request.add_argument("--json", action="store_true")
+    root_chat_result = root_chat_sub.add_parser("result", help="Validate a host result and continue Root routing only on verified evidence")
+    root_chat_result.add_argument("target", type=Path)
+    root_chat_result.add_argument("--request", required=True, help="JSON host request returned by root-chat request")
+    root_chat_result.add_argument("--result", required=True, help="Structured JSON result from the selected host")
+    root_chat_result.add_argument("--home", type=Path, default=default_fabric_home())
+    root_chat_result.add_argument("--json", action="store_true")
     guard = sub.add_parser("guards", help="Record and process concrete project-local Guard failures")
     guard_sub = guard.add_subparsers(dest="guard_command", required=True)
     guard_failure = guard_sub.add_parser("failure", help="Record one Guard failure and its declared policy outcome", description="Requires a claimed task, a concrete failure and an existing project-local evidence artifact. Records the pinned Guard outcome; it never retries the action.", epilog="Example: ai-agent-fabric guards failure /path/to/project --session my-task --idempotency-key failure-1 --incident-id incident-1 --guard command --artifact docs/specs/active/my-task/evidence/failure.md --json. Next: follow the returned retry, block or escalation.")
@@ -708,6 +723,26 @@ def main(*, project_runtime: Path | None = None, project_bootstrap: bool = False
         require_bound_project(args.target, args.home)
         snapshot = restore_memory(args.target.resolve(), args.session)
         print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else snapshot)
+    elif args.command == "root-chat" and args.root_chat_command == "request":
+        binding = require_bound_project(args.target, args.home)
+        if args.client not in binding["clients"]:
+            parser.error(f"Client is not bound to this project: {args.client}")
+        try:
+            result = prepare_project_root_route(args.target, args.task_id, args.title, args.client)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
+    elif args.command == "root-chat" and args.root_chat_command == "result":
+        try:
+            binding = require_bound_project(args.target, args.home)
+            host_request = json.loads(args.request)
+            host_result = json.loads(args.result)
+            if not isinstance(host_request, dict) or host_request.get("client") not in binding["clients"]:
+                parser.error("Root host request client is not bound to this project")
+            result = process_project_root_host_result(args.target, host_request, host_result)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result)
     elif args.command == "guards" and args.guard_command == "failure":
         result = record_guard_failure(
             args.target.resolve(),

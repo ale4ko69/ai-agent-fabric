@@ -9,7 +9,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from .identifiers import is_safe_identifier
+from .identifiers import is_safe_identifier, require_task_id
 
 from .project_state import state_path
 from .release_journal import capture_completion, output_baseline, verify_outputs
@@ -18,7 +18,7 @@ from .task_specs import _artifact_digests, _research_baseline_sha256, archived_p
 
 SECRET_FIELD_MARKERS = {"token", "password", "secret", "apikey", "authorization", "credential", "privatekey"}
 CANONICAL_AGENTS = {"orchestrator", "explore", "plan", "opponent", "dev", "review", "validation", "maintenance", "design"}
-MEMORY_SCHEMA_VERSION = 18
+MEMORY_SCHEMA_VERSION = 19
 SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 SAFE_PATH_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 SECRET_VALUE_PATTERNS = (
@@ -192,6 +192,18 @@ CREATE TABLE IF NOT EXISTS delivery_drivers (
   exhausted INTEGER NOT NULL DEFAULT 0 CHECK(exhausted IN (0,1)),
   stop_json TEXT
 );
+CREATE TABLE IF NOT EXISTS project_root_chats (
+  client TEXT PRIMARY KEY CHECK(client IN ('codex', 'copilot', 'claude')),
+  project_ref TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  verification_ref TEXT NOT NULL,
+  last_task_id TEXT NOT NULL,
+  receipt_ref TEXT NOT NULL,
+  verified_at TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -307,6 +319,87 @@ def initialize(project_root: Path) -> Path:
     return database_path(project_root)
 
 
+ROOT_CHAT_CLIENTS = {"codex", "copilot", "claude"}
+
+
+def get_project_root_chat(project_root: Path, client: str) -> dict[str, str] | None:
+    """Read one verified, project-local Root identity without consulting chat titles."""
+    if not isinstance(client, str) or client not in ROOT_CHAT_CLIENTS:
+        raise ValueError("Unsupported project Root client")
+    root = project_root.resolve()
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        row = connection.execute(
+            "SELECT client, project_ref, thread_id, verification_ref, last_task_id, receipt_ref, verified_at, received_at, created_at, updated_at "
+            "FROM project_root_chats WHERE client=?", (client,),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        if result["project_ref"] != str(root):
+            raise ValueError("Project Root identity belongs to a different local project path")
+        return result
+    finally:
+        connection.close()
+
+
+def record_project_root_chat(
+    project_root: Path,
+    client: str,
+    thread_id: str,
+    verification_ref: str,
+    task_id: str,
+    receipt_ref: str,
+    *,
+    verified_at: str | None = None,
+    received_at: str | None = None,
+) -> dict[str, str]:
+    """Persist a Root identity only after host identity and task receipt readback."""
+    if not isinstance(client, str) or client not in ROOT_CHAT_CLIENTS:
+        raise ValueError("Unsupported project Root client")
+    stable_task_id = require_task_id(task_id)
+    for field, value in (("thread_id", thread_id), ("verification_ref", verification_ref), ("receipt_ref", receipt_ref)):
+        if not isinstance(value, str) or not value.strip() or len(value) > 512 or any(ord(character) < 32 for character in value):
+            raise ValueError(f"Invalid project Root {field}")
+    root = project_root.resolve()
+    verified_timestamp = _root_chat_timestamp(verified_at)
+    received_timestamp = _root_chat_timestamp(received_at)
+    connection = connect(root, create=False)
+    try:
+        _require_current_schema_connection(connection)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT project_ref, thread_id FROM project_root_chats WHERE client=?", (client,),
+            ).fetchone()
+            if existing is not None and (existing["project_ref"] != str(root) or existing["thread_id"] != thread_id):
+                raise ValueError("A different project Root is already recorded for this client")
+            connection.execute(
+                "INSERT INTO project_root_chats(client, project_ref, thread_id, verification_ref, last_task_id, receipt_ref, verified_at, received_at) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(client) DO UPDATE SET "
+                "verification_ref=excluded.verification_ref, last_task_id=excluded.last_task_id, "
+                "receipt_ref=excluded.receipt_ref, verified_at=excluded.verified_at, received_at=excluded.received_at, "
+                "updated_at=CURRENT_TIMESTAMP",
+                (client, str(root), thread_id, verification_ref, stable_task_id, receipt_ref,
+                 verified_timestamp, received_timestamp),
+            )
+        result = get_project_root_chat(root, client)
+        if result is None:
+            raise ValueError("Project Root identity was not persisted")
+        return result
+    finally:
+        connection.close()
+
+
+def _root_chat_timestamp(value: str | None) -> str:
+    if value is None:
+        return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if not isinstance(value, str) or not value.strip() or len(value) > 64 or any(ord(character) < 32 for character in value):
+        raise ValueError("Invalid project Root timestamp")
+    return value
+
+
 def _migrate_task_lifecycle_states(connection: sqlite3.Connection) -> None:
     """Expand lifecycle states and resume legacy internal successors safely."""
     connection.execute("ALTER TABLE task_lifecycles RENAME TO task_lifecycles_legacy")
@@ -394,7 +487,8 @@ def _require_current_schema_connection(connection: sqlite3.Connection) -> None:
     tables = {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     required_tables = {"sessions", "records", "delegation_requests", "result_outbox", "guard_failures", "guard_incidents_v16", "guard_outcomes", "task_lifecycles", "task_steps", "guard_trace_outbox", "socrates_chats",
                        "project_journal", "journal_output_baselines", "journal_contribution_proofs",
-                       "delivery_attempts", "delivery_reports", "delivery_enrollments", "delivery_authority_events", "delivery_drivers"}
+                       "delivery_attempts", "delivery_reports", "delivery_enrollments", "delivery_authority_events", "delivery_drivers",
+                       "project_root_chats"}
     if not required_tables.issubset(tables):
         raise ValueError("Project memory schema requires migration; run `memory init <project> --home <fabric-home>` explicitly")
     result_columns = {row["name"] for row in connection.execute("PRAGMA table_info(result_outbox)")}
