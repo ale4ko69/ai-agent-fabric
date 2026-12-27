@@ -171,7 +171,8 @@ ai-agent-fabric spec recover-metadata <target> <task-id> --apply --reviewed-prev
 Application requires a complete, conflict-free preview and creates only the missing
 `task.json`. It does not change task memory or approvals. If evidence changes, inspect
 a fresh preview. Unknown values may be supplied through `--owner-values '<json>'` and
-are attributed in the preview.
+are attributed in the preview. If supplied on preview, repeat the identical
+`--owner-values` JSON on apply so the reviewed preview digest matches.
 
 On a dual binding, initial `socrates claim` requires `--client codex` or
 `--client copilot` and the real ID of that client's visible Socrates session.
