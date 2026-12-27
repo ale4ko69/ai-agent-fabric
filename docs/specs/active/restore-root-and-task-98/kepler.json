@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "spec_revision": 2,
+  "plan_revision": 2,
+  "verdict": "advice",
+  "reviewed_artifacts": [
+    "spec.md",
+    "research.md",
+    "plan.md"
+  ],
+  "artifact_digests": {
+    "spec.md": "2169bbce0dfa6033ad1e4531c58c24aa53f78584000e5032980e228ca14e5929",
+    "research.md": "83620ad20c11e0d85f3aa81de2b8a274789059e54d0286ac8b0e51cf0a00a9ef",
+    "plan.md": "f1c2aae8f9c75dfb9d1f98cd75a6708a8000a48aac1c5256d92893ad21406b1c"
+  },
+  "out_of_scope_disposition": "none"
+}
