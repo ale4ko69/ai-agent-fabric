@@ -12,10 +12,13 @@ from typing import Any
 from .harness import flush_guard_traces, resume_snapshot
 from .memory import (
     activate_task_lifecycle, archive_completed_lifecycle, database_path, initialize,
-    observe_task_memory, prepare_socrates_chat, record, require_current_schema,
+    observe_task_memory, prepare_socrates_chat, record, require_current_schema, restore as restore_memory,
 )
 from .identifiers import require_task_id, slugify
-from .task_specs import archive_task as archive_task_package, archived_package_path, create_task, new_product_context, package_path, task_root, workflow_steps
+from .task_specs import (
+    apply_missing_task_metadata, archive_task as archive_task_package, archived_package_path,
+    create_task, new_product_context, package_path, preview_missing_task_metadata, task_root, workflow_steps,
+)
 
 
 def work_router(project_root: Path, selector: str | None = None) -> dict[str, Any]:
@@ -168,6 +171,53 @@ def restore_task(project_root: Path, task_id: str, *, client_selection: dict[str
         if request.get("selected_client", "codex") != "codex":
             request["action"] = "capability-blocked-new-product-requires-codex"
     return snapshot
+
+
+def recover_task_metadata(
+    project_root: Path,
+    task_id: str,
+    *,
+    owner_values: dict[str, object] | None = None,
+    apply: bool = False,
+    reviewed_preview_sha256: str | None = None,
+) -> dict[str, object]:
+    """Preview or explicitly apply recovery of one absent manifest without changing task memory."""
+    root = project_root.resolve()
+    memory_evidence = _task_metadata_memory_evidence(root, task_id)
+    if not apply:
+        if reviewed_preview_sha256 is not None:
+            raise ValueError("--reviewed-preview-sha256 requires --apply")
+        return preview_missing_task_metadata(root, task_id, memory_evidence=memory_evidence, owner_values=owner_values)
+    if reviewed_preview_sha256 is None:
+        raise ValueError("--apply requires the reviewed preview SHA-256")
+    # Re-read task-specific memory before the final apply check. This remains
+    # read-only and ensures the reviewed digest is compared to current evidence.
+    memory_evidence = _task_metadata_memory_evidence(root, task_id)
+    return apply_missing_task_metadata(
+        root, task_id, reviewed_preview_sha256,
+        memory_evidence=memory_evidence, owner_values=owner_values,
+    )
+
+
+def _task_metadata_memory_evidence(project_root: Path, task_id: str) -> dict[str, object]:
+    path = database_path(project_root)
+    if not path.is_file():
+        return {"status": "missing"}
+    try:
+        require_current_schema(project_root)
+        snapshot = restore_memory(project_root, task_id)
+    except KeyError:
+        return {"status": "task-session-not-found"}
+    except (OSError, ValueError, sqlite3.Error):
+        return {"status": "unavailable"}
+    session = snapshot.get("session")
+    steps = snapshot.get("steps")
+    safe: dict[str, object] = {"status": "available"}
+    if isinstance(session, dict) and isinstance(session.get("title"), str):
+        safe["title"] = session["title"]
+    if isinstance(steps, list):
+        safe["step_ids"] = [item["step_id"] for item in steps if isinstance(item, dict) and isinstance(item.get("step_id"), str)]
+    return safe
 
 
 def observe_tasks(project_root: Path, task_ids: list[str]) -> dict[str, Any]:
@@ -418,9 +468,8 @@ def _active_tasks(project_root: Path) -> tuple[list[dict[str, str]], list[dict[s
 def _task_diagnostic(package: Path, reason: str) -> dict[str, str]:
     metadata_path = package / "task.json"
     guidance = (
-        "No supported automatic recovery command applies to a missing task.json. "
-        "Preserve the package and ask the project owner to recover its metadata from a trusted source. "
-        "Fabric will not create a manifest or claim."
+        "Use `spec recover-metadata` to inspect provenance, unknowns, and conflicts. "
+        "Apply only a reviewed ready preview. Recovery writes task.json only and does not create a claim."
         if reason == "Missing task.json"
         else "Preserve the package for owner-directed review. Fabric will not repair metadata or create a claim."
     )

@@ -4,8 +4,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
-from ai_agent_fabric.task_specs import approve_planned_task, approval_preview, attest_chat_approval, attest_root_delegation, attest_root_approval, delegation_preview, revoke_root_delegation, create_task, implementation_readiness, slugify, validate_task
+from ai_agent_fabric.task_specs import _git_task_metadata_evidence, apply_missing_task_metadata, approve_planned_task, approval_preview, attest_chat_approval, attest_root_delegation, attest_root_approval, delegation_preview, preview_missing_task_metadata, revoke_root_delegation, create_task, implementation_readiness, slugify, validate_task
 from ai_agent_fabric.distribution import install_release, onboard_project
 
 
@@ -22,6 +24,145 @@ def bound_project(root: Path) -> Path:
 
 
 class TaskSpecsTest(unittest.TestCase):
+    def test_missing_metadata_preview_is_provenance_bound_and_apply_creates_only_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = bound_project(Path(directory))
+            package = create_task(project, "Fix save error", "small-bug")
+            (package / "task.json").unlink()
+            owner_values = {
+                "work_class": "small-bug",
+                "tracker": {"provider": "none", "reference": None, "url": None},
+                "workflow": {"schema_version": 1, "spec_revision": 1, "plan_revision": 1},
+            }
+            preview = preview_missing_task_metadata(project, "fix-save-error", owner_values=owner_values)
+            self.assertTrue(preview["ready"])
+            self.assertEqual(preview["proposed_metadata"]["title"], "Fix save error")
+            self.assertTrue(any(source["kind"] == "task-document" for source in preview["sources"]))
+            self.assertEqual(preview["unknown_fields"], [])
+            result = apply_missing_task_metadata(
+                project, "fix-save-error", preview["preview_sha256"], owner_values=owner_values,
+            )
+            self.assertTrue(result["created"])
+            self.assertEqual(json.loads((package / "task.json").read_text(encoding="utf-8"))["title"], "Fix save error")
+
+    def test_missing_metadata_conflict_blocks_owner_override_and_stale_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = bound_project(Path(directory))
+            package = create_task(project, "Fix save error", "small-bug")
+            (package / "task.json").unlink()
+            conflict = preview_missing_task_metadata(
+                project, "fix-save-error", memory_evidence={"title": "Different title"},
+                owner_values={"title": "Owner title"},
+            )
+            self.assertFalse(conflict["ready"])
+            self.assertIn("title", conflict["conflict_fields"])
+            stale = preview_missing_task_metadata(
+                project, "fix-save-error", owner_values={
+                    "work_class": "small-bug",
+                    "tracker": {"provider": "none", "reference": None, "url": None},
+                    "workflow": {"schema_version": 1, "spec_revision": 1, "plan_revision": 1},
+                },
+            )
+            (package / "tasks.md").write_text("# Tasks — Changed title\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "evidence changed"):
+                apply_missing_task_metadata(
+                    project, "fix-save-error", stale["preview_sha256"], owner_values=stale["owner_values"],
+                )
+            self.assertFalse((package / "task.json").exists())
+
+    def test_unreadable_present_source_blocks_recovery_and_missing_sources_are_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = bound_project(Path(directory))
+            package = create_task(project, "Fix save error", "small-bug")
+            (package / "task.json").unlink()
+            original_read_bytes = Path.read_bytes
+
+            def read_with_document_denied(path: Path) -> bytes:
+                if path == package / "tasks.md":
+                    raise PermissionError("fixture unreadable source")
+                return original_read_bytes(path)
+
+            owner_values = {
+                "title": "Fix save error",
+                "work_class": "small-bug",
+                "tracker": {"provider": "none", "reference": None, "url": None},
+                "workflow": {"schema_version": 1, "spec_revision": 1, "plan_revision": 1},
+            }
+            with mock.patch.object(Path, "read_bytes", read_with_document_denied):
+                preview = preview_missing_task_metadata(project, "fix-save-error", owner_values=owner_values)
+            self.assertFalse(preview["inspection_complete"])
+            self.assertFalse(preview["ready"])
+            self.assertTrue(any(source["status"] == "unreadable" for source in preview["incomplete_sources"]))
+            self.assertTrue(any(source["status"] == "missing" for source in preview["sources"]))
+
+    def test_failed_exclusive_write_removes_partial_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = bound_project(Path(directory))
+            package = create_task(project, "Fix save error", "small-bug")
+            (package / "task.json").unlink()
+            owner_values = {
+                "work_class": "small-bug",
+                "tracker": {"provider": "none", "reference": None, "url": None},
+                "workflow": {"schema_version": 1, "spec_revision": 1, "plan_revision": 1},
+            }
+            preview = preview_missing_task_metadata(project, "fix-save-error", owner_values=owner_values)
+            with mock.patch("ai_agent_fabric.task_specs.os.write", side_effect=OSError("injected write failure")):
+                with self.assertRaisesRegex(ValueError, "partial output was removed"):
+                    apply_missing_task_metadata(
+                        project, "fix-save-error", preview["preview_sha256"], owner_values=owner_values,
+                    )
+            self.assertFalse((package / "task.json").exists())
+
+    def test_tag_only_manifest_is_used_as_git_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            package = root / "docs/specs/active/task-id"
+            package.mkdir(parents=True)
+            metadata = {
+                "schema_version": 1, "id": "task-id", "title": "Tagged task", "work_class": "planned",
+                "status": "active", "tracker": {"provider": "none", "reference": None, "url": None},
+                "workflow": {"schema_version": 1, "spec_revision": 2, "plan_revision": 3},
+            }
+            raw = json.dumps(metadata).encode("utf-8")
+
+            def fake_git(arguments: list[str], **kwargs: object) -> SimpleNamespace:
+                if "rev-parse" in arguments:
+                    return SimpleNamespace(returncode=0, stdout=str(root) + "\n", stderr="")
+                if "for-each-ref" in arguments:
+                    self.assertIn("refs/tags", arguments)
+                    return SimpleNamespace(returncode=0, stdout="refs/tags/task-v1\n", stderr="")
+                if "log" in arguments:
+                    if "refs/tags/task-v1" in arguments:
+                        return SimpleNamespace(returncode=0, stdout="abc123\n", stderr="")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if "show" in arguments:
+                    return SimpleNamespace(returncode=0, stdout=raw, stderr=b"")
+                raise AssertionError(arguments)
+
+            with mock.patch("ai_agent_fabric.task_specs.subprocess.run", side_effect=fake_git):
+                sources, conflicts = _git_task_metadata_evidence(root, [("active", package)], "task-id")
+            self.assertEqual(conflicts, [])
+            self.assertTrue(any(source.get("reference") == "refs/tags/task-v1" and source.get("metadata") == metadata
+                                for source in sources))
+
+    def test_git_history_timeout_is_reported_as_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            package = root / "docs/specs/active/task-id"
+            package.mkdir(parents=True)
+
+            def fake_git(arguments: list[str], **kwargs: object) -> SimpleNamespace:
+                if "rev-parse" in arguments:
+                    return SimpleNamespace(returncode=0, stdout=str(root) + "\n", stderr="")
+                if "for-each-ref" in arguments:
+                    return SimpleNamespace(returncode=0, stdout="refs/tags/task-v1\n", stderr="")
+                raise subprocess.TimeoutExpired(arguments, 5)
+
+            with mock.patch("ai_agent_fabric.task_specs.subprocess.run", side_effect=fake_git):
+                sources, _ = _git_task_metadata_evidence(root, [("active", package)], "task-id")
+            self.assertTrue(any(source.get("status") == "timeout" and source.get("inspection_complete") is False
+                                for source in sources))
+
     def test_russian_title_uses_english_ascii_task_id_and_preserves_title(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             project = bound_project(Path(directory))
